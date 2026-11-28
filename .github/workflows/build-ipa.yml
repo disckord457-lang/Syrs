@@ -15,6 +15,40 @@ jobs:
         with:
           path: pampgram
 
+      # Ensure the Nora source archive is unpacked and mod/ is at the expected path.
+      - name: Prepare Nora source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="$GITHUB_WORKSPACE/pampgram"
+          if [ ! -f "$ROOT/mod/telegram-ios.patch" ]; then
+            echo "mod/telegram-ios.patch is not at the repository root; searching ZIP archives..."
+            found=""
+            while IFS= read -r -d '' archive; do
+              echo "Checking archive: $(basename "$archive")"
+              unzip -oq "$archive" -d "$ROOT/unpacked"
+              candidate="$(find "$ROOT/unpacked" -type f -path '*/mod/telegram-ios.patch' -print -quit)"
+              if [ -n "$candidate" ]; then
+                found="${candidate%/mod/telegram-ios.patch}"
+                break
+              fi
+            done < <(find "$ROOT" -maxdepth 2 -type f -iname '*.zip' -print0)
+            if [ -z "$found" ]; then
+              echo "FAIL: no ZIP archive containing mod/telegram-ios.patch was found."
+              echo "Upload the Nora project ZIP to the root of the Syrs repository."
+              exit 1
+            fi
+            cp -R "$found/mod" "$ROOT/mod"
+            for file in apply-profile-info.py apply-profile-visuals.py; do
+              if [ -f "$found/mod/$file" ]; then cp "$found/mod/$file" "$ROOT/mod/$file"; fi
+            done
+          fi
+          test -f "$ROOT/mod/telegram-ios.patch"
+          test -d "$ROOT/mod/components"
+          echo "Nora source files are ready:"
+          ls -lh "$ROOT/mod/telegram-ios.patch"
+          ls -1 "$ROOT/mod/components"
+
       # Telegram-iOS pins Xcode 26.2. Keeping the runner on that exact toolchain avoids
       # compiler crashes caused by mixing a newer Xcode with the upstream Bazel cache.
       - name: Select Xcode 26.2
@@ -33,9 +67,6 @@ jobs:
         run: |
           git clone --recursive --shallow-submodules --depth 1 -j8 \
             https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
-          echo "=== Telegram-iOS commit used for this run ==="
-          git -C telegram-ios rev-parse HEAD
-          git -C telegram-ios show -s --format="Commit date: %cI%nCommit subject: %s" HEAD
 
       # mod/components/* are whole new Bazel packages, dropped in as-is under a single
       # PampGram/ directory; mod/telegram-ios.patch only touches files that already exist
@@ -258,43 +289,6 @@ jobs:
       # fine and expected: Sideloadly / AltStore / an on-device signer strip it and re-sign
       # with YOUR Apple ID at install time. They only need a structurally valid device .ipa,
       # which is what this produces.
-      # Diagnostic only: expose OpenSSL stderr for each bundled fake provisioning profile.
-      # This does not modify, re-sign, or bypass verification of any profile.
-      - name: Diagnose provisioning profile CMS signatures
-        if: always()
-        working-directory: telegram-ios
-        run: |
-          set +e
-          echo "=== OpenSSL version ==="
-          /usr/bin/openssl version
-          echo
-          shopt -s nullglob
-          profiles=(build-system/fake-codesigning/profiles/*.mobileprovision)
-          if [ ${#profiles[@]} -eq 0 ]; then
-            echo "No .mobileprovision files found."
-            exit 0
-          fi
-          for profile in "${profiles[@]}"; do
-            echo
-            echo "=== Checking: $profile ==="
-            /usr/bin/openssl smime -inform der -verify -noverify -in "$profile" -out /tmp/profile-check.plist 2>/tmp/profile-check.stderr
-            result=$?
-            echo "OpenSSL exit code: $result"
-            if [ -s /tmp/profile-check.stderr ]; then
-              echo "--- OpenSSL stderr ---"
-              cat /tmp/profile-check.stderr
-            fi
-            if [ "$result" -eq 0 ]; then
-              echo "--- Parsed profile summary ---"
-              /usr/libexec/PlistBuddy -c "Print :Name" /tmp/profile-check.plist 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Print :ExpirationDate" /tmp/profile-check.plist 2>/dev/null || true
-              /usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /tmp/profile-check.plist 2>/dev/null || true
-            fi
-          done
-          rm -f /tmp/profile-check.plist /tmp/profile-check.stderr
-          echo
-          echo "Diagnostic complete. The normal build step will still perform its own verification."
-
       - name: Build device IPA (fake-signed)
         working-directory: telegram-ios
         run: |
