@@ -29,46 +29,83 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
-      - name: Check out compatible Telegram-iOS revision
+      # Upstream Telegram-iOS moves every day, and mod/telegram-ios.patch was cut against one
+      # specific commit. Cloning "latest" (what this step used to do) is exactly why the patch
+      # stopped applying. The patch records, for every file it modifies, the short hash of the
+      # upstream file it was made from ("index OLD..NEW" lines). The step below walks back
+      # through upstream history and picks the commit whose files match those hashes.
+      # Nothing is guessed: the chosen SHA is printed, and the next step refuses to continue
+      # unless the whole patch applies cleanly to it.
+      - name: Check out Telegram-iOS (history only, no submodules yet)
         run: |
           set -euo pipefail
-          # PampGram's known-good Actions run was on 2026-09-27. Start from the
-          # Telegram-iOS history as it existed on that date, then verify the Nora
-          # patch against each candidate before selecting it.
           git clone --filter=blob:none --no-checkout \
             https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
-          PATCH="$GITHUB_WORKSPACE/pampgram/mod/telegram-ios.patch"
-          test -s "$PATCH"
-          cd telegram-ios
-          echo "Searching Telegram-iOS commits at or before 2026-09-27..."
-          MATCH=""
-          while IFS= read -r COMMIT; do
-            git checkout --quiet --detach "$COMMIT"
-            if git apply --check "$PATCH" >/dev/null 2>&1; then
-              MATCH="$COMMIT"
-              break
-            fi
-          done < <(git log origin/master --before='2026-09-28T00:00:00Z' -n 250 --format='%H')
-          if [ -z "$MATCH" ]; then
-            echo "FAIL: Nora patch did not apply to any of the 250 Telegram-iOS commits"
-            echo "at or before 2026-09-27. No source files were modified."
-            exit 1
-          fi
-          git checkout --quiet --detach "$MATCH"
-          echo "Selected Telegram-iOS commit: $MATCH"
-          echo "Selected commit date: $(git show -s --format=%cI "$MATCH")"
-          echo "telegram_commit=$MATCH" >> "$GITHUB_OUTPUT"
-          git submodule update --init --recursive --depth 1 -j8
+          git -C telegram-ios log -1 --format="upstream HEAD is %H (%cd)"
+
+      - name: Find the Telegram-iOS commit the patch was made for
+        working-directory: telegram-ios
+        run: |
+          set -euo pipefail
+          cat > /tmp/find-base.py <<'PYEOF'
+          import re, subprocess, sys
+          patch, limit = sys.argv[1], sys.argv[2]
+          def git(*a, inp=None):
+              return subprocess.run(["git", *a], input=inp, capture_output=True, text=True).stdout
+          files, cur = {}, None
+          for line in open(patch, encoding="utf-8", errors="replace"):
+              m = re.match(r"diff --git a/(.+?) b/", line)
+              if m:
+                  cur = m.group(1)
+                  continue
+              m = re.match(r"index ([0-9a-f]+)\.\.([0-9a-f]+)", line)
+              if m and cur and set(m.group(1)) != {"0"}:
+                  files[cur] = m.group(1)
+          print(f"patch modifies {len(files)} existing upstream files", file=sys.stderr)
+          best = (-1, "", [])
+          for c in git("rev-list", f"--max-count={limit}", "HEAD").split():
+              inp = "".join(f"{c}:{p}\n" for p in files)
+              out = git("cat-file", "--batch-check=%(objectname)", inp=inp).splitlines()
+              miss = [p for (p, h), o in zip(files.items(), out) if not o.startswith(h)]
+              if len(files) - len(miss) > best[0]:
+                  best = (len(files) - len(miss), c, miss)
+              if not miss:
+                  break
+          score, c, miss = best
+          print(f"best candidate {c}: {score}/{len(files)} files match", file=sys.stderr)
+          for p in miss:
+              print(f"  does not match: {p}", file=sys.stderr)
+          print(c)
+          PYEOF
+          BASE="$(python3 /tmp/find-base.py ../pampgram/mod/telegram-ios.patch 5000)"
+          echo "Chosen Telegram-iOS commit: $BASE"
+          git checkout --quiet "$BASE"
+          git log -1 --format='%H  %cd  %s'
+          echo "TELEGRAM_BASE=$BASE" >> "$GITHUB_ENV"
+
+      - name: Fetch Telegram-iOS submodules for that commit
+        working-directory: telegram-ios
+        run: |
+          set -euo pipefail
+          git submodule update --init --recursive --depth 1 --jobs 8
 
       # mod/components/* are whole new Bazel packages, dropped in as-is under a single
       # PampGram/ directory; mod/telegram-ios.patch only touches files that already exist
       # upstream. Keeping the two apart means editing our own Swift never requires
       # regenerating the patch.
+      #
+      # `git apply --check` is all-or-nothing: if even one hunk of one file does not match, it
+      # fails here and nothing is applied, so the build can never continue on a half-applied
+      # patch. It also prints every file that fails, not just the first.
       - name: Apply the PampGram patch
         working-directory: telegram-ios
         run: |
-          test -s ../pampgram/mod/telegram-ios.patch
-          git apply --check ../pampgram/mod/telegram-ios.patch
+          set -euo pipefail
+          if ! git apply --check ../pampgram/mod/telegram-ios.patch; then
+            echo "FAIL: the patch does not apply to upstream commit $TELEGRAM_BASE (files listed above)."
+            echo "The patch was cut against a different commit than any the finder step could match."
+            exit 1
+          fi
           git apply ../pampgram/mod/telegram-ios.patch
           mkdir -p submodules/TelegramUI/Components/PampGram
           cp -R ../pampgram/mod/components/. submodules/TelegramUI/Components/PampGram/
