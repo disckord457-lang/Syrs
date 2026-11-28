@@ -8,19 +8,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      # The repo uses git submodules (TMessagesProj_Modules etc.), so --recursive is required.
       - name: Clone Telegram Android
-        run: git clone --depth 1 https://github.com/DrKLO/Telegram.git tg
+        run: git clone --recursive --shallow-submodules --depth 1 https://github.com/DrKLO/Telegram.git tg
 
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 17
 
-      # The runner already has the Android SDK preinstalled; we only accept the licenses
-      # so Gradle can download any missing SDK/NDK pieces by itself.
-      - name: Accept Android SDK licenses
+      # The runner already has the Android SDK. Accept licenses and install the NDK/SDK
+      # versions that Telegram's README asks for (NDK 27.2.12479018, SDK 36).
+      - name: Install Android SDK/NDK pieces
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "ndk;27.2.12479018" || true
 
       - name: Build
         working-directory: tg
