@@ -1,3 +1,4 @@
+
 name: Build IPA (device, fake-signed)
 
 # Manual only — this is a huge build (Telegram-iOS plus WebRTC/dav1d/libvpx/td from
@@ -356,26 +357,53 @@ jobs:
       # with YOUR Apple ID at install time. They only need a structurally valid device .ipa,
       # which is what this produces.
       # The provisioning profiles that Telegram-iOS ships in build-system/fake-codesigning carry
-      # an ExpirationDate (2026-10-30 in the profile that failed run #21). rules_apple refuses to
-      # use an expired profile: "provisioning profile ExpirationDate ... is in the past". The
-      # profiles and certificates are NOT edited here (their signatures stay untouched). Instead
-      # the throw-away runner's clock is set back to a date before that expiry for the duration of
-      # the Bazel build only, and set back to real time right after. The runner is destroyed when
-      # the job ends. The result is still a structurally valid device IPA that AltStore/Sideloadly
-      # re-sign with your own Apple ID, which replaces the fake signature and profile entirely.
-      - name: Set the runner clock back before the profile expiry
+      # an ExpirationDate (2026-10-30 in the profile that failed). rules_apple refuses an expired
+      # profile: "provisioning profile ExpirationDate ... is in the past". The profiles and
+      # certificates are NOT edited. Setting the clock back for the whole build does not work
+      # either (run 22: Bazel could not download anything, TLS certificates looked "not yet
+      # valid"). So the build runs in two passes on the throw-away runner:
+      #   pass 1, real time: downloads everything and compiles everything. It is expected to stop
+      #          at the profile check; that one failure is tolerated, any other failure is not.
+      #   pass 2, clock set back 35 days: nothing needs downloading any more, so only the
+      #          signing step is left, which now sees an unexpired profile.
+      # The clock is put back to real time right afterwards. The result is a structurally valid
+      # device IPA; AltStore/Sideloadly replace the fake signature with your own Apple ID's.
+      - name: Build device IPA, pass 1 (real time)
+        working-directory: telegram-ios
+        run: |
+          set +e
+          python3 build-system/Make/Make.py \
+            --cacheDir="$HOME/telegram-bazel-cache" \
+            build \
+            --configurationPath=build-system/pampgram-configuration.json \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --buildNumber=1 \
+            --configuration=release_arm64 \
+            --outputBuildArtifactsPath="$GITHUB_WORKSPACE/output" 2>&1 | tee /tmp/build-pass1.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" -eq 0 ]; then
+            echo "Pass 1 succeeded; pass 2 is not needed."
+            echo "BUILD_DONE=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          if grep -q "is in the past" /tmp/build-pass1.log; then
+            echo "Pass 1 stopped at the expired provisioning profile, as expected. Going to pass 2."
+            exit 0
+          fi
+          echo "FAIL: pass 1 failed for a reason other than the expired profile (exit $rc)."
+          exit "$rc"
+
+      - name: Set the runner clock back 35 days
+        if: env.BUILD_DONE != '1'
         run: |
           set -u
           echo "real time now: $(date -u)"
           sudo systemsetup -setusingnetworktime off 2>&1 || true
-          TARGET="$(date -u -v-60d +%m%d%H%M%y)"
-          sudo date -u "$TARGET"
+          sudo date -u "$(date -u -v-35d +%m%d%H%M%y)"
           echo "build clock:   $(date -u)"
-          case "$(date -u +%Y%m%d)" in
-            20261030|20261031|202611*|202612*|2027*) echo "WARNING: the clock is still after the profile expiry" ;;
-          esac
 
-      - name: Build device IPA (fake-signed)
+      - name: Build device IPA, pass 2 (clock before profile expiry)
+        if: env.BUILD_DONE != '1'
         working-directory: telegram-ios
         run: |
           python3 build-system/Make/Make.py \
