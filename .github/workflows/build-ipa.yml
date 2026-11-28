@@ -15,6 +15,27 @@ jobs:
         with:
           path: pampgram
 
+      # Fail in seconds, with a readable list, if the repository is missing any file the
+      # build needs (a file that did not finish uploading from a phone is the usual cause).
+      - name: Check that the Nora files are in the repository
+        working-directory: pampgram
+        run: |
+          set -u
+          echo "--- repository contents ---"
+          find . -path ./.git -prune -o -type f -print | grep -v '/Sources/' | sort
+          missing=0
+          for f in mod/telegram-ios.patch mod/apply-profile-visuals.py mod/apply-profile-info.py \
+                   mod/components/PampGramCore/BUILD mod/components/PampGramSettingsUI/BUILD \
+                   mod/components/PhantomGiftKit/BUILD; do
+            if [ ! -s "$f" ]; then echo "MISSING or empty: $f"; missing=1; fi
+          done
+          ls -l mod/telegram-ios.patch 2>/dev/null || true
+          if [ "$missing" = 1 ]; then
+            echo "FAIL: add the missing files to the repository with exactly these paths."
+            exit 1
+          fi
+          echo "OK: all required files are present."
+
       # Telegram-iOS pins Xcode 26.2. Keeping the runner on that exact toolchain avoids
       # compiler crashes caused by mixing a newer Xcode with the upstream Bazel cache.
       - name: Select Xcode 26.2
