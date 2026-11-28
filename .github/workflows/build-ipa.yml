@@ -1,3 +1,7 @@
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 name: Build IPA (device, fake-signed)
 
 # Manual only — this is a huge build (Telegram-iOS plus WebRTC/dav1d/libvpx/td from
