@@ -175,6 +175,39 @@ jobs:
           fi
           echo "OK: signing identity is installed and trusted."
 
+      # The fake provisioning profiles shipped in Telegram-iOS expired on 2026-10-30, and
+      # rules_apple refuses to build with an expired profile ("ExpirationDate ... is in the
+      # past"). We push the expiry date into the future. First try patching the date in
+      # place (same length, so the file structure stays valid); if the profile can then not
+      # be decoded any more, fall back to editing the plist and re-signing it with the
+      # fake identity that was just installed into the keychain.
+      - name: Extend expiry of the fake provisioning profiles
+        working-directory: telegram-ios
+        run: |
+          set -eu
+          shopt -s nullglob
+          FILES=(build-system/fake-codesigning/profiles/*.mobileprovision)
+          echo "Found ${#FILES[@]} profile(s)"
+          test ${#FILES[@]} -gt 0
+          for f in "${FILES[@]}"; do
+            echo "--- $f"
+            cp "$f" "$RUNNER_TEMP/orig.mobileprovision"
+            echo "before: $(security cms -D -i "$f" | plutil -extract ExpirationDate raw -o - - || echo '?')"
+            LC_ALL=C perl -0pi -e 's/(<key>ExpirationDate<\/key>\s*<date>)\d{4}/${1}2035/' "$f"
+            AFTER="$(security cms -D -i "$f" 2>/dev/null | plutil -extract ExpirationDate raw -o - - 2>/dev/null || true)"
+            case "$AFTER" in
+              2035*) echo "patched in place -> $AFTER" ;;
+              *)
+                echo "in-place patch not readable, re-signing instead"
+                cp "$RUNNER_TEMP/orig.mobileprovision" "$f"
+                security cms -D -i "$f" > "$RUNNER_TEMP/p.plist"
+                plutil -replace ExpirationDate -date "2035-01-01T00:00:00Z" "$RUNNER_TEMP/p.plist"
+                security cms -S -N "Telegram FZ-LLC" -k pampgram.keychain-db -i "$RUNNER_TEMP/p.plist" -o "$f"
+                echo "re-signed -> $(security cms -D -i "$f" | plutil -extract ExpirationDate raw -o - -)"
+                ;;
+            esac
+          done
+
       # The bundle_id and team_id MUST match what's baked into the fake provisioning profiles
       # shipped in build-system/fake-codesigning/profiles/ (Telegram.mobileprovision carries
       # application-identifier C67CF9S4VU.ph.telegra.Telegraph) — a mismatch fails codesigning.
