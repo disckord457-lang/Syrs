@@ -298,6 +298,7 @@ jobs:
       - name: Build device IPA (fake-signed)
         working-directory: telegram-ios
         run: |
+          set -o pipefail
           python3 build-system/Make/Make.py ${OVERRIDE_XCODE:-} \
             --cacheDir="$HOME/telegram-bazel-cache" \
             build \
@@ -305,7 +306,20 @@ jobs:
             --codesigningInformationPath=build-system/fake-codesigning \
             --buildNumber=1 \
             --configuration=release_arm64 \
-            --outputBuildArtifactsPath="$GITHUB_WORKSPACE/output"
+            --outputBuildArtifactsPath="$GITHUB_WORKSPACE/output" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      # Short summary of why the build failed, so the error is easy to find on a phone.
+      - name: Why did the build fail
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          test -f "$LOG" || { echo "no build log"; exit 0; }
+          sed '/^Traceback/,$d' "$LOG" > "$RUNNER_TEMP/pre.log"
+          echo "=============== FIRST ERRORS ==============="
+          grep -n -m6 -B3 -A12 -E "ERROR:|error:|FAILED:|fatal error|Error:" "$RUNNER_TEMP/pre.log" || echo "(nothing matched)"
+          echo
+          echo "=============== LAST 60 LINES BEFORE THE CRASH ==============="
+          tail -n 60 "$RUNNER_TEMP/pre.log"
 
       - name: Save Bazel cache
         if: always()
