@@ -15,6 +15,43 @@ jobs:
         with:
           path: pampgram
 
+      # The repository may store the project sources in a ZIP instead of expanded folders.
+      # Extract only the archive that contains the required PampGram patch.
+      - name: Prepare PampGram source files
+        shell: bash
+        run: |
+          set -euo pipefail
+          PATCH="$GITHUB_WORKSPACE/pampgram/mod/telegram-ios.patch"
+
+          if [ ! -f "$PATCH" ]; then
+            echo "Patch is not present as an expanded file. Searching ZIP archives..."
+            found=""
+            while IFS= read -r -d '' archive; do
+              if unzip -Z1 "$archive" | grep -qx 'mod/telegram-ios.patch'; then
+                found="$archive"
+                break
+              fi
+            done < <(find "$GITHUB_WORKSPACE/pampgram" -maxdepth 2 -type f -iname '*.zip' -print0)
+
+            if [ -z "$found" ]; then
+              echo "ERROR: mod/telegram-ios.patch was not found."
+              echo "The repository must contain either the expanded mod/ folder or a ZIP"
+              echo "whose archive root contains mod/telegram-ios.patch."
+              echo "Files currently checked out:"
+              find "$GITHUB_WORKSPACE/pampgram" -maxdepth 3 -type f | head -100
+              exit 1
+            fi
+
+            echo "Extracting project archive: $(basename "$found")"
+            unzip -o "$found" -d "$GITHUB_WORKSPACE/pampgram"
+          fi
+
+          test -f "$PATCH"
+          test -d "$GITHUB_WORKSPACE/pampgram/mod/components"
+          test -f "$GITHUB_WORKSPACE/pampgram/mod/apply-profile-visuals.py"
+          test -f "$GITHUB_WORKSPACE/pampgram/mod/apply-profile-info.py"
+          echo "PampGram patch, components, and helper scripts are present."
+
       # Telegram-iOS pins Xcode 26.2. Keeping the runner on that exact toolchain avoids
       # compiler crashes caused by mixing a newer Xcode with the upstream Bazel cache.
       - name: Select Xcode 26.2
