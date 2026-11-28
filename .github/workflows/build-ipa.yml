@@ -27,23 +27,21 @@ jobs:
           unzip -q -o "$ZIP" -d pampgram
           ls pampgram/mod
 
-      # Telegram-iOS pins Xcode 26.2. Keeping the runner on that exact toolchain avoids
-      # compiler crashes caused by mixing a newer Xcode with the upstream Bazel cache.
+      # Use the newest Xcode 26.x on the runner and always skip Telegram's strict
+      # Xcode version check (the commit we end up on may ask for a newer Xcode than
+      # the runner has, e.g. "Required Xcode version is 26.6, but 26.2 is reported").
       - name: Select Xcode
         run: |
           set -euo pipefail
-          XCODE_APP="/Applications/Xcode_26.2.app"
-          if [ ! -d "$XCODE_APP" ]; then
-            echo "Xcode 26.2 is not on this runner. Available Xcodes:"
-            ls -1 /Applications | grep -i '^Xcode' || true
-            XCODE_APP="$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | grep -vi 'release_candidate\|beta' | sort -V | tail -n1 || true)"
-            if [ -z "$XCODE_APP" ]; then
-              echo "FAIL: no Xcode 26.x found on this runner."
-              exit 1
-            fi
-            echo "Using $XCODE_APP and skipping Telegram's strict Xcode version check."
-            echo "OVERRIDE_XCODE=--overrideXcodeVersion" >> "$GITHUB_ENV"
+          echo "Available Xcodes:"
+          ls -1 /Applications | grep -i '^Xcode' || true
+          XCODE_APP="$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | grep -vi 'release_candidate\|beta' | sort -V | tail -n1 || true)"
+          if [ -z "$XCODE_APP" ]; then
+            echo "FAIL: no Xcode 26.x found on this runner."
+            exit 1
           fi
+          echo "Using $XCODE_APP and skipping Telegram's strict Xcode version check."
+          echo "OVERRIDE_XCODE=--overrideXcodeVersion" >> "$GITHUB_ENV"
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
