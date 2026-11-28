@@ -347,7 +347,7 @@ jobs:
         run: |
           LOG="$RUNNER_TEMP/build.log"
           test -f "$LOG" || { echo "no build log"; exit 0; }
-          sed '/^Traceback/,$d' "$LOG" > "$RUNNER_TEMP/pre.log"
+          cp "$LOG" "$RUNNER_TEMP/pre.log"
           echo "=============== FIRST ERRORS ==============="
           grep -n -m6 -B3 -A12 -E "ERROR:|error:|FAILED:|fatal error|Error:" "$RUNNER_TEMP/pre.log" || echo "(nothing matched)"
           echo
