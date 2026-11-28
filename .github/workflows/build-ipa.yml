@@ -6,8 +6,6 @@ name: Build IPA (device, fake-signed)
 
 # Manual only — this is a huge build (Telegram-iOS plus WebRTC/dav1d/libvpx/td from
 # source). Run it from the Actions tab when you actually want a new .ipa.
-on:
-  workflow_dispatch: {}
 
 jobs:
   build:
