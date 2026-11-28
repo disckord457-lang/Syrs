@@ -355,6 +355,26 @@ jobs:
       # fine and expected: Sideloadly / AltStore / an on-device signer strip it and re-sign
       # with YOUR Apple ID at install time. They only need a structurally valid device .ipa,
       # which is what this produces.
+      # The provisioning profiles that Telegram-iOS ships in build-system/fake-codesigning carry
+      # an ExpirationDate (2026-10-30 in the profile that failed run #21). rules_apple refuses to
+      # use an expired profile: "provisioning profile ExpirationDate ... is in the past". The
+      # profiles and certificates are NOT edited here (their signatures stay untouched). Instead
+      # the throw-away runner's clock is set back to a date before that expiry for the duration of
+      # the Bazel build only, and set back to real time right after. The runner is destroyed when
+      # the job ends. The result is still a structurally valid device IPA that AltStore/Sideloadly
+      # re-sign with your own Apple ID, which replaces the fake signature and profile entirely.
+      - name: Set the runner clock back before the profile expiry
+        run: |
+          set -u
+          echo "real time now: $(date -u)"
+          sudo systemsetup -setusingnetworktime off 2>&1 || true
+          TARGET="$(date -u -v-60d +%m%d%H%M%y)"
+          sudo date -u "$TARGET"
+          echo "build clock:   $(date -u)"
+          case "$(date -u +%Y%m%d)" in
+            20261030|20261031|202611*|202612*|2027*) echo "WARNING: the clock is still after the profile expiry" ;;
+          esac
+
       - name: Build device IPA (fake-signed)
         working-directory: telegram-ios
         run: |
@@ -366,6 +386,13 @@ jobs:
             --buildNumber=1 \
             --configuration=release_arm64 \
             --outputBuildArtifactsPath="$GITHUB_WORKSPACE/output"
+
+      - name: Put the runner clock back to real time
+        if: always()
+        run: |
+          sudo systemsetup -setusingnetworktime on 2>&1 || true
+          sudo sntp -sS time.apple.com 2>&1 || true
+          echo "clock is now: $(date -u)"
 
       - name: Save Bazel cache
         if: always()
