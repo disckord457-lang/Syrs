@@ -47,13 +47,33 @@ jobs:
           sudo xcode-select -s "$XCODE_APP/Contents/Developer"
           xcodebuild -version
 
-      - name: Check out Telegram-iOS
+      # The patch was written against some specific Telegram-iOS commit. Instead of guessing
+      # the date, walk back day by day from today and stop at the newest commit where
+      # `git apply --check` accepts the patch.
+      - name: Check out Telegram-iOS (find the commit the patch fits)
         run: |
-          git clone --filter=blob:none https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
+          set -eu
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
           cd telegram-ios
-          SHA=$(git rev-list -n 1 --before="2026-02-01" origin/master)
-          echo "Using commit $SHA"
-          git checkout "$SHA"
+          PATCH="$GITHUB_WORKSPACE/pampgram/mod/telegram-ios.patch"
+          FOUND=""
+          LAST=""
+          for i in $(seq 0 500); do
+            D=$(date -u -v-${i}d +%Y-%m-%d)
+            SHA=$(git rev-list -n 1 --before="$D 23:59" origin/master || true)
+            [ -n "$SHA" ] || break
+            [ "$SHA" != "$LAST" ] || continue
+            LAST="$SHA"
+            git checkout -q -f "$SHA"
+            if git apply --check "$PATCH" >/dev/null 2>&1; then
+              FOUND="$SHA"
+              echo "Patch fits commit $SHA (as of $D)"
+              break
+            fi
+            echo "no fit: $D ($SHA)"
+          done
+          test -n "$FOUND" || { echo "FAIL: no commit in the last 500 days accepts the patch"; exit 1; }
           git submodule update --init --recursive --depth 1 -j8
 
       # mod/components/* are whole new Bazel packages, dropped in as-is under a single
