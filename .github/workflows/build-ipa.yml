@@ -21,6 +21,21 @@ jobs:
         working-directory: pampgram
         run: |
           set -u
+          # The repository may hold the project as an un-extracted Nora*.zip (GitHub on a phone
+          # cannot unzip). If mod/ is not there, take it out of the zip.
+          if [ ! -s mod/telegram-ios.patch ]; then
+            ZIP="$(ls -1 Nora*.zip 2>/dev/null | sort | tail -1 || true)"
+            if [ -n "$ZIP" ]; then
+              echo "mod/ not found in the repository; unpacking it from $ZIP"
+              rm -rf /tmp/nora-zip && mkdir -p /tmp/nora-zip
+              unzip -q "$ZIP" -d /tmp/nora-zip
+              MODDIR="$(find /tmp/nora-zip -maxdepth 3 -type d -name mod | head -1)"
+              if [ -n "$MODDIR" ]; then
+                rm -rf mod
+                cp -R "$MODDIR" mod
+              fi
+            fi
+          fi
           echo "--- repository contents ---"
           find . -path ./.git -prune -o -type f -print | grep -v '/Sources/' | sort
           missing=0
