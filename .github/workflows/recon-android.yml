@@ -1372,14 +1372,12 @@ jobs:
           #     override only; it never edits the Telegram account's real phone number.
           edit(
               pa,
-              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");\n'
               '                        detailCell.setTextAndValue(text, LocaleController.getString(isFragmentPhoneNumber ? R.string.AnonymousNumber : R.string.PhoneMobile), false);',
               '                        boolean faceGramVisualNumber = user != null && UserObject.isUserSelf(user) && org.telegram.messenger.NoraFeatures.get(org.telegram.messenger.NoraFeatures.KEY_VISUAL_ANON_NUMBER, false);\n'
               '                        if (faceGramVisualNumber) {\n'
               '                            text = "+888";\n'
-              '                            phoneNumber = null;\n'
               '                        }\n'
-              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");\n'
+              '                        isFragmentPhoneNumber = faceGramVisualNumber || (phoneNumber != null && phoneNumber.startsWith("888") && phoneNumber.length() == 11);\n'
               '                        detailCell.setTextAndValue(text, LocaleController.getString(isFragmentPhoneNumber ? R.string.AnonymousNumber : R.string.PhoneMobile), false);',
               "profile: render visual +888 in own profile",
           )
