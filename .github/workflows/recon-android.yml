@@ -1368,17 +1368,39 @@ jobs:
               "                } else if (id == add_shortcut) {\n",
               "profile menu click",
           )
-          # 6b. Show the visual +888 in the actual phone row of the owner's profile.
-          #     This changes only the rendered text; Telegram's real phone remains unchanged.
-          soft_edit_regex(
+          # 6b. Render +888 in the owner's actual profile phone row. This is a local visual
+          #     override only; it never edits the Telegram account's real phone number.
+          edit(
               pa,
-              r'(?m)^\s*isFragmentPhoneNumber = phoneNumber != null && phoneNumber\.matches\("888\\d\{8\}"\);$',
-              '                        if (user != null && UserObject.isUserSelf(user) && org.telegram.messenger.NoraFeatures.get(org.telegram.messenger.NoraFeatures.KEY_VISUAL_ANON_NUMBER, false)) {\n'
+              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");\n'
+              '                        detailCell.setTextAndValue(text, LocaleController.getString(isFragmentPhoneNumber ? R.string.AnonymousNumber : R.string.PhoneMobile), false);',
+              '                        boolean faceGramVisualNumber = user != null && UserObject.isUserSelf(user) && org.telegram.messenger.NoraFeatures.get(org.telegram.messenger.NoraFeatures.KEY_VISUAL_ANON_NUMBER, false);\n'
+              '                        if (faceGramVisualNumber) {\n'
               '                            text = "+888";\n'
               '                            phoneNumber = null;\n'
               '                        }\n'
-              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");',
+              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");\n'
+              '                        detailCell.setTextAndValue(text, LocaleController.getString(isFragmentPhoneNumber ? R.string.AnonymousNumber : R.string.PhoneMobile), false);',
               "profile: render visual +888 in own profile",
+          )
+          # A tap on the visually replaced number copies +888 instead of exposing the real number.
+          edit(
+              pa,
+              '            final TLRPC.User user = getMessagesController().getUser(userId);\n'
+              '            if (user == null || user.phone == null || user.phone.length() == 0 || getParentActivity() == null) {\n'
+              '                return false;\n'
+              '            }',
+              '            final TLRPC.User user = getMessagesController().getUser(userId);\n'
+              '            if (position == phoneRow && myProfile && user != null && getParentActivity() != null && UserObject.isUserSelf(user) && org.telegram.messenger.NoraFeatures.get(org.telegram.messenger.NoraFeatures.KEY_VISUAL_ANON_NUMBER, false)) {\n'
+              '                android.content.ClipboardManager faceGramClipboard = (android.content.ClipboardManager) ApplicationLoader.applicationContext.getSystemService(Context.CLIPBOARD_SERVICE);\n'
+              '                if (faceGramClipboard != null) faceGramClipboard.setPrimaryClip(android.content.ClipData.newPlainText("phone", "+888"));\n'
+              '                Toast.makeText(getParentActivity(), "Скопирован отображаемый номер +888", Toast.LENGTH_SHORT).show();\n'
+              '                return true;\n'
+              '            }\n'
+              '            if (user == null || user.phone == null || user.phone.length() == 0 || getParentActivity() == null) {\n'
+              '                return false;\n'
+              '            }',
+              "profile: copy visual +888 on tap",
           )
           # 7. Ghost mode -------------------------------------------------------------------------------
           mc = f"{JAVA}/messenger/MessagesController.java"
