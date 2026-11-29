@@ -28,7 +28,6 @@ jobs:
           # The repo uses git submodules (TMessagesProj_Modules etc.).
           git -C tg submodule update --init --recursive --depth 1
           git -C tg log -1 --format='checked out %H  %s'
-
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -41,17 +40,16 @@ jobs:
           SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-36" "ndk;27.2.12479018" || true
-
       # ---- Face Gram: the files below are written here so this single workflow file is all you
       # ---- need to edit. NoraFeatures.java / NoraSnowView.java / NoraSettingsActivity.java are the
       # ---- new code. apply-nora-android.py makes the anchor-checked edits in Telegram's files and
       # ---- stops the build, naming the file, if a required anchor is not found exactly once.
+      # ---- Optional edits (photos, calls, early snow) are skipped with a WARN line instead.
       - name: Write the Face Gram files
         run: |
           mkdir -p /tmp/nora
           cat > /tmp/nora/NoraFeatures.java <<'NORA_JAVA_EOF'
           package org.telegram.messenger;
-
           import android.app.Activity;
           import android.app.AlertDialog;
           import android.app.Application;
@@ -65,37 +63,39 @@ jobs:
           import android.view.ViewGroup;
           import android.widget.FrameLayout;
           import android.widget.Toast;
-
           import org.telegram.tgnet.TLRPC;
           import org.telegram.ui.NoraSnowView;
-
           import java.lang.ref.WeakReference;
           import java.util.ArrayList;
           import java.util.Calendar;
           import java.util.TimeZone;
-
           /**
            * Face Gram: local switches and small client-side features.
            * Everything here is stored on the device and derived from data the client already has.
            */
           public class NoraFeatures {
-
               private static final String PREFS = "nora_features";
               public static final String KEY_GHOST_READ = "ghost_read";
               public static final String KEY_GHOST_TYPING = "ghost_typing";
               public static final String KEY_GHOST_ONLINE = "ghost_online";
               public static final String KEY_PROFILE_INFO = "profile_info";
+              public static final String KEY_PROFILE_ID = "profile_id";
+              public static final String KEY_PROFILE_DC = "profile_dc";
+              public static final String KEY_PROFILE_REG = "profile_reg";
+              public static final String KEY_CALL_CONFIRM = "call_confirm";
+              public static final String KEY_BIG_PHOTOS = "big_photos";
+              public static final String KEY_PHOTO_QUALITY = "photo_quality";
               public static final String KEY_SNOW = "snow";
-
+              public static final String KEY_VISUAL_ANON_NUMBER = "visual_anon_number";
+              public static final int DEFAULT_PHOTO_QUALITY = 80;
               private static final String SNOW_TAG = "nora_snow_overlay";
-
               private static volatile boolean hooksInstalled;
               private static WeakReference<Activity> lastActivity;
-
+              private static long lastCallUserId;
+              private static long lastCallTime;
               private static SharedPreferences prefs() {
                   return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
               }
-
               public static boolean get(String key, boolean def) {
                   try {
                       ensureHooks();
@@ -104,48 +104,112 @@ jobs:
                       return def;
                   }
               }
-
               public static void set(String key, boolean value) {
                   try {
                       prefs().edit().putBoolean(key, value).apply();
                   } catch (Throwable ignore) {
                   }
               }
-
+              public static int getInt(String key, int def) {
+                  try {
+                      return prefs().getInt(key, def);
+                  } catch (Throwable e) {
+                      return def;
+                  }
+              }
+              public static void setInt(String key, int value) {
+                  try {
+                      prefs().edit().putInt(key, value).apply();
+                  } catch (Throwable ignore) {
+                  }
+              }
               /** Do not tell the server that messages were read. */
               public static boolean ghostRead() {
                   return get(KEY_GHOST_READ, false);
               }
-
               /** Do not send "typing..." and similar actions. */
               public static boolean ghostTyping() {
                   return get(KEY_GHOST_TYPING, false);
               }
-
               /** Do not mark the account as online. */
               public static boolean ghostOnline() {
                   return get(KEY_GHOST_ONLINE, false);
               }
-
               /** Show the "profile info" item in the profile menu. */
               public static boolean profileInfoEnabled() {
                   return get(KEY_PROFILE_INFO, true);
               }
-
               /** Falling snowflakes over the whole app. */
               public static boolean snowEnabled() {
                   return get(KEY_SNOW, true);
               }
-
+              // ------------------------------------------------------------------------------------------
+              // Photos (hooked from AndroidUtilities.getPhotoSize and ImageLoader.scaleAndSaveImageInternal)
+              // ------------------------------------------------------------------------------------------
+              /** Longest side of compressed outgoing photos: 2560 instead of 1280. */
+              public static boolean bigPhotos() {
+                  return get(KEY_BIG_PHOTOS, false);
+              }
+              /** JPEG quality of outgoing photos. Thumbnails (low quality values) are left alone. */
+              public static int photoQuality(int original) {
+                  try {
+                      int v = getInt(KEY_PHOTO_QUALITY, DEFAULT_PHOTO_QUALITY);
+                      if (v == DEFAULT_PHOTO_QUALITY || original < 75) {
+                          return original;
+                      }
+                      return Math.max(10, Math.min(100, v));
+                  } catch (Throwable e) {
+                      return original;
+                  }
+              }
+              // ------------------------------------------------------------------------------------------
+              // Call confirmation (hooked from VoIPHelper.startCall)
+              // ------------------------------------------------------------------------------------------
+              private static boolean callBypass;
+              public static boolean callConfirmNeeded(Activity activity, TLRPC.User user) {
+                  try {
+                      if (activity == null || user == null || callBypass || !get(KEY_CALL_CONFIRM, true)) {
+                          return false;
+                      }
+                      // startCall can be re-entered after a permission prompt: do not ask twice in a row.
+                      if (lastCallUserId == user.id && System.currentTimeMillis() - lastCallTime < 30000) {
+                          return false;
+                      }
+                      return true;
+                  } catch (Throwable e) {
+                      return false;
+                  }
+              }
+              public static void confirmCall(final Activity activity, final TLRPC.User user, final boolean video, final Runnable proceed) {
+                  String name;
+                  try {
+                      name = UserObject.getUserName(user);
+                  } catch (Throwable e) {
+                      name = "";
+                  }
+                  new AlertDialog.Builder(activity)
+                          .setTitle(video ? "Видеозвонок" : "Звонок")
+                          .setMessage((video ? "Начать видеозвонок" : "Позвонить") + (name.length() > 0 ? " — " + name : "") + "?")
+                          .setPositiveButton(video ? "Позвонить по видео" : "Позвонить", (dialog, which) -> {
+                              lastCallUserId = user.id;
+                              lastCallTime = System.currentTimeMillis();
+                              callBypass = true;
+                              try {
+                                  proceed.run();
+                              } finally {
+                                  callBypass = false;
+                              }
+                          })
+                          .setNegativeButton("Отмена", null)
+                          .show();
+              }
               // ------------------------------------------------------------------------------------------
               // Snow overlay
               // ------------------------------------------------------------------------------------------
-
               /** Called from Application.onCreate when that edit could be applied (see apply script). */
               public static void onAppCreate(Application app) {
                   installHooks(app);
               }
-
               private static void ensureHooks() {
                   if (hooksInstalled) {
                       return;
@@ -158,7 +222,6 @@ jobs:
                   } catch (Throwable ignore) {
                   }
               }
-
               private static synchronized void installHooks(Application app) {
                   if (hooksInstalled || app == null) {
                       return;
@@ -168,29 +231,23 @@ jobs:
                       @Override
                       public void onActivityCreated(Activity activity, Bundle savedInstanceState) {
                       }
-
                       @Override
                       public void onActivityStarted(Activity activity) {
                       }
-
                       @Override
                       public void onActivityResumed(Activity activity) {
                           lastActivity = new WeakReference<>(activity);
                           refreshSnow(activity);
                       }
-
                       @Override
                       public void onActivityPaused(Activity activity) {
                       }
-
                       @Override
                       public void onActivityStopped(Activity activity) {
                       }
-
                       @Override
                       public void onActivitySaveInstanceState(Activity activity, Bundle outState) {
                       }
-
                       @Override
                       public void onActivityDestroyed(Activity activity) {
                       }
@@ -215,7 +272,6 @@ jobs:
                       }
                   });
               }
-
               /** Adds or removes the snow overlay of the given activity according to the switch. */
               public static void refreshSnow(final Activity activity) {
                   if (activity == null) {
@@ -245,24 +301,28 @@ jobs:
                       activity.runOnUiThread(r);
                   }
               }
-
               // ------------------------------------------------------------------------------------------
               // Profile info
               // ------------------------------------------------------------------------------------------
-
               public static void showProfileInfo(Activity activity, TLRPC.User user) {
                   if (activity == null || user == null) {
                       return;
                   }
                   final String id = String.valueOf(user.id);
                   StringBuilder sb = new StringBuilder();
-                  sb.append("Telegram ID: ").append(id).append("\n");
-                  Integer dc = null;
-                  if (user.photo != null && user.photo.dc_id != 0) {
-                      dc = user.photo.dc_id;
+                  if (get(KEY_PROFILE_ID, true)) {
+                      sb.append("Telegram ID: ").append(id).append("\n");
                   }
-                  sb.append("Дата-центр: ").append(datacenterDescription(dc)).append("\n");
-                  sb.append("Регистрация: ").append(approximateRegistration(user.id)).append("\n");
+                  if (get(KEY_PROFILE_DC, true)) {
+                      Integer dc = null;
+                      if (user.photo != null && user.photo.dc_id != 0) {
+                          dc = user.photo.dc_id;
+                      }
+                      sb.append("Дата-центр: ").append(datacenterDescription(dc)).append("\n");
+                  }
+                  if (get(KEY_PROFILE_REG, true)) {
+                      sb.append("Регистрация: ").append(approximateRegistration(user.id)).append("\n");
+                  }
                   ArrayList<String> types = new ArrayList<>();
                   if (user.bot) {
                       types.add("бот");
@@ -279,8 +339,11 @@ jobs:
                   if (user.fake) {
                       types.add("фейк");
                   }
-                  sb.append("Тип аккаунта: ").append(types.isEmpty() ? "обычный" : join(types)).append("\n\n");
-                  sb.append("Данные берутся из того, что клиент уже получил от Telegram. Дата регистрации — оценка по ID, не точное значение.");
+                  sb.append("Тип аккаунта: ").append(types.isEmpty() ? "обычный" : join(types)).append("\n");
+                  if (UserObject.isUserSelf(user) && get(KEY_VISUAL_ANON_NUMBER, false)) {
+                      sb.append("Визуальный номер: +888 (только на этом устройстве)\n");
+                  }
+                  sb.append("\nДанные берутся из того, что клиент уже получил от Telegram. Дата регистрации — оценка по ID, не точное значение. Визуальный +888 не меняет номер аккаунта на серверах Telegram.");
                   new AlertDialog.Builder(activity)
                           .setTitle("Информация о профиле")
                           .setMessage(sb.toString())
@@ -294,7 +357,33 @@ jobs:
                           .setNegativeButton("Закрыть", null)
                           .show();
               }
-
+              /** Local gift showcase. These entries are saved only on this device and are not sent to Telegram. */
+              public static void showLocalGifts(final Activity activity, final TLRPC.User user) {
+                  if (activity == null || user == null) return;
+                  final String key = "local_gifts_" + user.id;
+                  final SharedPreferences store = prefs();
+                  final String current = store.getString(key, "");
+                  final String message = current == null || current.trim().isEmpty()
+                          ? "Коллекция пока пуста. Добавленные здесь подарки видны только в этой копии Face Gram."
+                          : current + "\n\nЭто локальная коллекция: подарки не отправляются и не появляются в официальном Telegram.";
+                  final android.widget.EditText input = new android.widget.EditText(activity);
+                  input.setSingleLine(true);
+                  input.setHint("Название подарка");
+                  new AlertDialog.Builder(activity)
+                          .setTitle("Подарки Face Gram")
+                          .setMessage(message)
+                          .setView(input)
+                          .setPositiveButton("Добавить локально", (dialog, which) -> {
+                              String value = input.getText() == null ? "" : input.getText().toString().trim();
+                              if (!value.isEmpty()) {
+                                  String updated = current == null || current.trim().isEmpty() ? "• " + value : current + "\n• " + value;
+                                  store.edit().putString(key, updated).apply();
+                                  Toast.makeText(activity, "Добавлено только на этом устройстве", Toast.LENGTH_SHORT).show();
+                              }
+                          })
+                          .setNegativeButton("Закрыть", null)
+                          .show();
+              }
               private static String join(ArrayList<String> items) {
                   StringBuilder sb = new StringBuilder();
                   for (int i = 0; i < items.size(); i++) {
@@ -305,7 +394,6 @@ jobs:
                   }
                   return sb.toString();
               }
-
               private static String datacenterDescription(Integer dc) {
                   if (dc == null) {
                       return "неизвестен (нет фото профиля)";
@@ -323,7 +411,6 @@ jobs:
                           return "DC" + dc;
                   }
               }
-
               // Reference points (user id -> registration time, unix seconds).
               // Telegram does not send the real date, so the result is only an estimate.
               private static final long[] ANCHOR_IDS = {
@@ -346,12 +433,10 @@ jobs:
               };
               // The last four points are rough: only the year is shown for them.
               private static final int PRECISE_COUNT = 36;
-
               private static final String[] MONTHS = {
                       "январь", "февраль", "март", "апрель", "май", "июнь",
                       "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"
               };
-
               private static String approximateRegistration(long userId) {
                   if (userId <= 0) {
                       return "—";
@@ -378,7 +463,6 @@ jobs:
                   }
                   return "≈ " + year + " г. (грубо)";
               }
-
               private static int yearOf(long time) {
                   Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
                   c.setTimeInMillis(time * 1000L);
@@ -388,24 +472,18 @@ jobs:
           NORA_JAVA_EOF
           cat > /tmp/nora/NoraSnowView.java <<'NORA_SNOW_EOF'
           package org.telegram.ui;
-
           import android.content.Context;
           import android.graphics.Canvas;
           import android.graphics.Paint;
           import android.os.SystemClock;
           import android.view.View;
-
           import org.telegram.messenger.AndroidUtilities;
-
           import java.util.Random;
-
           /**
            * Face Gram: falling snowflakes. Draws over the whole screen and never takes touches.
            */
           public class NoraSnowView extends View {
-
               private static final int COUNT = 55;
-
               private final float[] fx = new float[COUNT];
               private final float[] fy = new float[COUNT];
               private final float[] radius = new float[COUNT];
@@ -416,7 +494,6 @@ jobs:
               private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
               private final Random random = new Random();
               private long lastTime;
-
               public NoraSnowView(Context context) {
                   super(context);
                   setClickable(false);
@@ -429,7 +506,6 @@ jobs:
                       seed(i, true);
                   }
               }
-
               private void seed(int i, boolean anywhere) {
                   fx[i] = random.nextFloat();
                   fy[i] = anywhere ? random.nextFloat() : -0.05f;
@@ -438,7 +514,6 @@ jobs:
                   sway[i] = AndroidUtilities.dp(4f + random.nextFloat() * 14f);
                   phase[i] = random.nextFloat() * 6.2831f;
               }
-
               @Override
               protected void onDraw(Canvas canvas) {
                   int w = getWidth();
@@ -482,40 +557,153 @@ jobs:
           NORA_SNOW_EOF
           cat > /tmp/nora/NoraSettingsActivity.java <<'NORA_SETTINGS_EOF'
           package org.telegram.ui;
-
+          import android.animation.ValueAnimator;
           import android.content.Context;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
           import android.graphics.Typeface;
+          import android.graphics.drawable.ColorDrawable;
           import android.graphics.drawable.GradientDrawable;
+          import android.graphics.drawable.StateListDrawable;
+          import android.text.Editable;
+          import android.text.TextWatcher;
           import android.view.Gravity;
+          import android.view.MotionEvent;
           import android.view.View;
           import android.view.ViewGroup;
+          import android.view.ViewOutlineProvider;
+          import android.view.inputmethod.EditorInfo;
+          import android.widget.EditText;
           import android.widget.FrameLayout;
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
-
           import org.telegram.messenger.AndroidUtilities;
           import org.telegram.messenger.NoraFeatures;
           import org.telegram.messenger.R;
           import org.telegram.ui.ActionBar.ActionBar;
           import org.telegram.ui.ActionBar.BaseFragment;
           import org.telegram.ui.ActionBar.Theme;
-          import org.telegram.ui.Cells.TextCheckCell;
-
+          import java.util.ArrayList;
+          import java.util.Locale;
           /**
            * Face Gram settings screen. Opened from the three-dot menu of Settings.
+           * Rounded cards, iOS-style switches and sliders, search over all rows.
            */
           public class NoraSettingsActivity extends BaseFragment {
-
-              private interface OnChange {
-                  void apply(boolean value);
+              private static final int TOGGLE = 0;
+              private static final int SLIDER = 1;
+              private static class Row {
+                  int type;
+                  String key;
+                  String title;
+                  boolean def;
+                  boolean snow;
+                  boolean badge;
+                  int min;
+                  int max;
+                  int defInt;
               }
-
+              private static class Group {
+                  String header;
+                  String footer;
+                  final ArrayList<Row> rows = new ArrayList<>();
+              }
+              private final ArrayList<Group> groups = new ArrayList<>();
+              private int bg, card, textPrimary, textSecondary, divider, accent, switchOn, switchOff, pressed;
+              private LinearLayout content;
+              private EditText searchField;
+              // ------------------------------------------------------------------------------------------
+              // Model: every row here is wired to a real feature in NoraFeatures
+              // ------------------------------------------------------------------------------------------
+              private Group group(String header, String footer) {
+                  Group g = new Group();
+                  g.header = header;
+                  g.footer = footer;
+                  groups.add(g);
+                  return g;
+              }
+              private Row toggle(Group g, String key, String title, boolean def) {
+                  Row r = new Row();
+                  r.type = TOGGLE;
+                  r.key = key;
+                  r.title = title;
+                  r.def = def;
+                  g.rows.add(r);
+                  return r;
+              }
+              private Row slider(Group g, String key, String title, int min, int max, int def) {
+                  Row r = new Row();
+                  r.type = SLIDER;
+                  r.key = key;
+                  r.title = title;
+                  r.min = min;
+                  r.max = max;
+                  r.defInt = def;
+                  g.rows.add(r);
+                  return r;
+              }
+              private void buildModel() {
+                  groups.clear();
+                  Group g = group("ВИД", "Падающие снежинки поверх всего приложения. Касания они не перехватывают.");
+                  Row snow = toggle(g, NoraFeatures.KEY_SNOW, "❄ Снежинки", true);
+                  snow.snow = true;
+                  snow.badge = true;
+                  g = group("GHOST", "Другие люди не увидят, что вы прочитали сообщение, печатаете или в сети. У вас чат при этом выглядит прочитанным.");
+                  toggle(g, NoraFeatures.KEY_GHOST_READ, "Не отправлять «прочитано»", false);
+                  toggle(g, NoraFeatures.KEY_GHOST_TYPING, "Не показывать «печатает…»", false);
+                  toggle(g, NoraFeatures.KEY_GHOST_ONLINE, "Всегда не в сети", false);
+                  g = group("ПРОФИЛИ", "В профиле любого пользователя в меню ⋮ появится пункт с ID, дата-центром, примерной датой регистрации и типом аккаунта. Чтобы переключатель подействовал, откройте профиль заново.");
+                  toggle(g, NoraFeatures.KEY_PROFILE_INFO, "Информация о профиле", true);
+                  toggle(g, NoraFeatures.KEY_PROFILE_ID, "ID профилей", true);
+                  toggle(g, NoraFeatures.KEY_PROFILE_DC, "Показать дата-центр (DC)", true);
+                  toggle(g, NoraFeatures.KEY_PROFILE_REG, "Показать дату регистрации", true);
+                  toggle(g, NoraFeatures.KEY_VISUAL_ANON_NUMBER, "Визуальный номер +888 (только мой профиль)", false);
+                  g = group("ПОДАРКИ", "Локальная коллекция подарков для профилей. Записи хранятся только на этом устройстве и не отправляются в Telegram.");
+                  g = group(null, "Face Gram запросит подтверждение перед совершением звонка.");
+                  toggle(g, NoraFeatures.KEY_CALL_CONFIRM, "Подтверждение вызова", true);
+                  g = group("ФОТОГРАФИИ", "Качество исходящих фото. 80% — как в обычном Telegram.");
+                  slider(g, NoraFeatures.KEY_PHOTO_QUALITY, "Качество", 10, 100, NoraFeatures.DEFAULT_PHOTO_QUALITY);
+                  g = group(null, "Увеличить лимит сторон для сжатых фото до 2560пкс.");
+                  toggle(g, NoraFeatures.KEY_BIG_PHOTOS, "Отправлять большие фото", false);
+              }
+              // ------------------------------------------------------------------------------------------
+              // Screen
+              // ------------------------------------------------------------------------------------------
+              private void computeColors() {
+                  int w = Theme.getColor(Theme.key_windowBackgroundWhite);
+                  double lum = (0.299 * Color.red(w) + 0.587 * Color.green(w) + 0.114 * Color.blue(w)) / 255.0;
+                  boolean dark = lum < 0.5;
+                  if (dark) {
+                      bg = 0xFF000000;
+                      card = 0xFF1C1C1E;
+                      textPrimary = 0xFFFFFFFF;
+                      textSecondary = 0xFF8E8E93;
+                      divider = 0xFF2E2E30;
+                      switchOff = 0xFF39393D;
+                      pressed = 0x1AFFFFFF;
+                  } else {
+                      bg = 0xFFF2F2F7;
+                      card = 0xFFFFFFFF;
+                      textPrimary = 0xFF000000;
+                      textSecondary = 0xFF6D6D72;
+                      divider = 0xFFE5E5EA;
+                      switchOff = 0xFFE3E3E8;
+                      pressed = 0x14000000;
+                  }
+                  accent = 0xFF3478F6;
+                  switchOn = 0xFF34C759;
+              }
               @Override
               public View createView(Context context) {
+                  computeColors();
                   actionBar.setBackButtonImage(R.drawable.ic_ab_back);
                   actionBar.setAllowOverlayTitle(true);
                   actionBar.setTitle("Face Gram");
+                  actionBar.setBackgroundColor(bg);
+                  actionBar.setTitleColor(textPrimary);
+                  actionBar.setItemsColor(textPrimary, false);
                   actionBar.setActionBarMenuOnItemClick(new ActionBar.ActionBarMenuOnItemClick() {
                       @Override
                       public void onItemClick(int id) {
@@ -524,112 +712,364 @@ jobs:
                           }
                       }
                   });
-
                   FrameLayout root = new FrameLayout(context);
-                  root.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
+                  root.setBackgroundColor(bg);
                   fragmentView = root;
-
                   ScrollView scroll = new ScrollView(context);
                   scroll.setFillViewport(true);
+                  scroll.setVerticalScrollBarEnabled(false);
                   root.addView(scroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-                  LinearLayout list = new LinearLayout(context);
-                  list.setOrientation(LinearLayout.VERTICAL);
-                  scroll.addView(list, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                  addHeader(list, context, "ВИД");
-                  addSnowRow(list, context);
-                  addInfo(list, context, "Падающие снежинки поверх всего приложения. Касания они не перехватывают.");
-
-                  addHeader(list, context, "GHOST");
-                  addSwitch(list, context, "Не отправлять «прочитано»", NoraFeatures.get(NoraFeatures.KEY_GHOST_READ, false), true,
-                          v -> NoraFeatures.set(NoraFeatures.KEY_GHOST_READ, v));
-                  addSwitch(list, context, "Не показывать «печатает…»", NoraFeatures.get(NoraFeatures.KEY_GHOST_TYPING, false), true,
-                          v -> NoraFeatures.set(NoraFeatures.KEY_GHOST_TYPING, v));
-                  addSwitch(list, context, "Всегда не в сети", NoraFeatures.get(NoraFeatures.KEY_GHOST_ONLINE, false), false,
-                          v -> NoraFeatures.set(NoraFeatures.KEY_GHOST_ONLINE, v));
-                  addInfo(list, context, "Другие люди не увидят, что вы прочитали сообщение, печатаете или в сети. У вас чат при этом выглядит прочитанным.");
-
-                  addHeader(list, context, "ПРОФИЛИ");
-                  addSwitch(list, context, "Информация о профиле", NoraFeatures.get(NoraFeatures.KEY_PROFILE_INFO, true), false,
-                          v -> NoraFeatures.set(NoraFeatures.KEY_PROFILE_INFO, v));
-                  addInfo(list, context, "В профиле любого пользователя в меню ⋮ появится пункт с ID, дата-центром, примерной датой регистрации и типом аккаунта. Чтобы переключатель подействовал, откройте профиль заново.");
-
+                  content = new LinearLayout(context);
+                  content.setOrientation(LinearLayout.VERTICAL);
+                  content.setPadding(AndroidUtilities.dp(16), AndroidUtilities.dp(8), AndroidUtilities.dp(16), AndroidUtilities.dp(32));
+                  scroll.addView(content, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  buildModel();
+                  content.addView(buildSearch(context), new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(52)));
+                  rebuild(context, "");
                   return fragmentView;
               }
-
-              private void addHeader(LinearLayout list, Context context, String text) {
-                  TextView header = new TextView(context);
-                  header.setText(text);
-                  header.setTextSize(14);
-                  header.setTypeface(Typeface.DEFAULT_BOLD);
-                  header.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteBlueHeader));
-                  header.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
-                  header.setPadding(AndroidUtilities.dp(21), AndroidUtilities.dp(16), AndroidUtilities.dp(21), AndroidUtilities.dp(6));
-                  list.addView(header, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-              }
-
-              private void addInfo(LinearLayout list, Context context, String text) {
-                  TextView info = new TextView(context);
-                  info.setText(text);
-                  info.setTextSize(13);
-                  info.setTextColor(Theme.getColor(Theme.key_windowBackgroundWhiteGrayText4));
-                  info.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundGray));
-                  info.setPadding(AndroidUtilities.dp(21), AndroidUtilities.dp(10), AndroidUtilities.dp(21), AndroidUtilities.dp(18));
-                  list.addView(info, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-              }
-
-              private TextCheckCell addSwitch(LinearLayout list, Context context, String title, boolean value, boolean divider, final OnChange change) {
-                  final TextCheckCell cell = new TextCheckCell(context);
-                  cell.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
-                  cell.setTextAndCheck(title, value, divider);
-                  cell.setOnClickListener(v -> {
-                      boolean now = !cell.isChecked();
-                      cell.setChecked(now);
-                      change.apply(now);
+              private View buildSearch(final Context context) {
+                  LinearLayout box = new LinearLayout(context);
+                  box.setOrientation(LinearLayout.HORIZONTAL);
+                  box.setGravity(Gravity.CENTER_VERTICAL);
+                  box.setBackground(round(card, 26));
+                  box.setPadding(AndroidUtilities.dp(18), 0, AndroidUtilities.dp(14), 0);
+                  View icon = new MagnifierView(context, textSecondary);
+                  box.addView(icon, new LinearLayout.LayoutParams(AndroidUtilities.dp(22), AndroidUtilities.dp(22)));
+                  searchField = new EditText(context);
+                  searchField.setHint("Поиск");
+                  searchField.setHintTextColor(textSecondary);
+                  searchField.setTextColor(textPrimary);
+                  searchField.setTextSize(18);
+                  searchField.setSingleLine(true);
+                  searchField.setBackground(null);
+                  searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+                  searchField.setPadding(AndroidUtilities.dp(10), 0, 0, 0);
+                  searchField.addTextChangedListener(new TextWatcher() {
+                      @Override
+                      public void beforeTextChanged(CharSequence s, int start, int count, int after) {
+                      }
+                      @Override
+                      public void onTextChanged(CharSequence s, int start, int before, int count) {
+                      }
+                      @Override
+                      public void afterTextChanged(Editable s) {
+                          rebuild(context, s.toString());
+                      }
                   });
-                  list.addView(cell, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-                  return cell;
+                  box.addView(searchField, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
+                  return box;
               }
-
-              private void addSnowRow(LinearLayout list, Context context) {
-                  FrameLayout wrap = new FrameLayout(context);
-                  final TextCheckCell cell = new TextCheckCell(context);
-                  cell.setBackgroundColor(Theme.getColor(Theme.key_windowBackgroundWhite));
-                  cell.setTextAndCheck("❄ Снежинки", NoraFeatures.snowEnabled(), false);
-                  cell.setOnClickListener(v -> {
-                      boolean now = !cell.isChecked();
-                      cell.setChecked(now);
-                      NoraFeatures.set(NoraFeatures.KEY_SNOW, now);
-                      NoraFeatures.refreshSnow(getParentActivity());
+              private void rebuild(Context context, String query) {
+                  if (content.getChildCount() > 1) {
+                      content.removeViews(1, content.getChildCount() - 1);
+                  }
+                  String q = query == null ? "" : query.trim().toLowerCase(Locale.getDefault());
+                  boolean any = false;
+                  for (Group g : groups) {
+                      ArrayList<Row> rows = new ArrayList<>();
+                      boolean headerMatch = g.header != null && g.header.toLowerCase(Locale.getDefault()).contains(q);
+                      for (Row r : g.rows) {
+                          if (q.length() == 0 || headerMatch || r.title.toLowerCase(Locale.getDefault()).contains(q)) {
+                              rows.add(r);
+                          }
+                      }
+                      if (rows.isEmpty()) {
+                          continue;
+                      }
+                      any = true;
+                      if (g.header != null) {
+                          content.addView(text(context, g.header, 13, textSecondary, 20, 26, 20, 8, false));
+                      } else {
+                          content.addView(new View(context), new LinearLayout.LayoutParams(1, AndroidUtilities.dp(18)));
+                      }
+                      LinearLayout cardView = new LinearLayout(context);
+                      cardView.setOrientation(LinearLayout.VERTICAL);
+                      cardView.setBackground(round(card, 26));
+                      cardView.setClipToOutline(true);
+                      cardView.setOutlineProvider(ViewOutlineProvider.BACKGROUND);
+                      for (int i = 0; i < rows.size(); i++) {
+                          if (i > 0) {
+                              View d = new View(context);
+                              d.setBackgroundColor(divider);
+                              LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1);
+                              dlp.leftMargin = AndroidUtilities.dp(18);
+                              dlp.rightMargin = AndroidUtilities.dp(2);
+                              cardView.addView(d, dlp);
+                          }
+                          Row r = rows.get(i);
+                          cardView.addView(r.type == SLIDER ? sliderRow(context, r) : toggleRow(context, r),
+                                  new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                      }
+                      content.addView(cardView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                      if (g.footer != null && q.length() == 0) {
+                          content.addView(text(context, g.footer, 13, textSecondary, 20, 8, 20, 0, false));
+                      }
+                  }
+                  if (!any) {
+                      content.addView(text(context, "Ничего не найдено", 16, textSecondary, 20, 40, 20, 0, true));
+                  }
+              }
+              private TextView text(Context context, String s, int sp, int color, int l, int t, int r, int b, boolean center) {
+                  TextView tv = new TextView(context);
+                  tv.setText(s);
+                  tv.setTextSize(sp);
+                  tv.setTextColor(color);
+                  if (center) {
+                      tv.setGravity(Gravity.CENTER_HORIZONTAL);
+                  }
+                  tv.setPadding(AndroidUtilities.dp(l), AndroidUtilities.dp(t), AndroidUtilities.dp(r), AndroidUtilities.dp(b));
+                  tv.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return tv;
+              }
+              private GradientDrawable round(int color, int radiusDp) {
+                  GradientDrawable d = new GradientDrawable();
+                  d.setColor(color);
+                  d.setCornerRadius(AndroidUtilities.dp(radiusDp));
+                  return d;
+              }
+              private StateListDrawable pressable() {
+                  StateListDrawable s = new StateListDrawable();
+                  s.addState(new int[]{android.R.attr.state_pressed}, new ColorDrawable(pressed));
+                  s.addState(new int[]{}, new ColorDrawable(0));
+                  return s;
+              }
+              private View toggleRow(Context context, final Row row) {
+                  LinearLayout line = new LinearLayout(context);
+                  line.setOrientation(LinearLayout.HORIZONTAL);
+                  line.setGravity(Gravity.CENTER_VERTICAL);
+                  line.setMinimumHeight(AndroidUtilities.dp(56));
+                  line.setBackground(pressable());
+                  line.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(10), AndroidUtilities.dp(16), AndroidUtilities.dp(10));
+                  TextView title = new TextView(context);
+                  title.setText(row.title);
+                  title.setTextSize(18);
+                  title.setTextColor(textPrimary);
+                  title.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  line.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  if (row.badge) {
+                      TextView badge = new TextView(context);
+                      badge.setText("NEW");
+                      badge.setTextSize(10);
+                      badge.setTypeface(Typeface.DEFAULT_BOLD);
+                      badge.setTextColor(0xFFFFFFFF);
+                      badge.setPadding(AndroidUtilities.dp(6), AndroidUtilities.dp(2), AndroidUtilities.dp(6), AndroidUtilities.dp(2));
+                      GradientDrawable bgd = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xFFFF7A18, 0xFFFF3D6E});
+                      bgd.setCornerRadius(AndroidUtilities.dp(7));
+                      badge.setBackground(bgd);
+                      LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                      blp.rightMargin = AndroidUtilities.dp(12);
+                      line.addView(badge, blp);
+                  }
+                  final IosSwitch sw = new IosSwitch(context, switchOn, switchOff);
+                  sw.setChecked(NoraFeatures.get(row.key, row.def), false);
+                  line.addView(sw, new LinearLayout.LayoutParams(AndroidUtilities.dp(51), AndroidUtilities.dp(31)));
+                  line.setOnClickListener(v -> {
+                      boolean now = !sw.isChecked();
+                      sw.setChecked(now, true);
+                      NoraFeatures.set(row.key, now);
+                      if (row.snow) {
+                          NoraFeatures.refreshSnow(getParentActivity());
+                      }
                   });
-                  wrap.addView(cell, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-
-                  TextView badge = new TextView(context);
-                  badge.setText("NEW");
-                  badge.setTextSize(10);
-                  badge.setTypeface(Typeface.DEFAULT_BOLD);
-                  badge.setTextColor(0xFFFFFFFF);
-                  badge.setPadding(AndroidUtilities.dp(6), AndroidUtilities.dp(2), AndroidUtilities.dp(6), AndroidUtilities.dp(2));
-                  GradientDrawable bg = new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xFFFF7A18, 0xFFFF3D6E});
-                  bg.setCornerRadius(AndroidUtilities.dp(7));
-                  badge.setBackground(bg);
-                  FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-                  lp.gravity = Gravity.END | Gravity.CENTER_VERTICAL;
-                  lp.rightMargin = AndroidUtilities.dp(82);
-                  wrap.addView(badge, lp);
-
-                  list.addView(wrap, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  return line;
+              }
+              private View sliderRow(Context context, final Row row) {
+                  LinearLayout box = new LinearLayout(context);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(12), AndroidUtilities.dp(18), AndroidUtilities.dp(8));
+                  FrameLayout labels = new FrameLayout(context);
+                  TextView min = new TextView(context);
+                  min.setText(row.min + "%");
+                  min.setTextSize(15);
+                  min.setTextColor(textSecondary);
+                  labels.addView(min, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.START));
+                  TextView max = new TextView(context);
+                  max.setText(row.max + "%");
+                  max.setTextSize(15);
+                  max.setTextColor(textSecondary);
+                  labels.addView(max, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.END));
+                  final TextView value = new TextView(context);
+                  int current = NoraFeatures.getInt(row.key, row.defInt);
+                  value.setText(current + "%");
+                  value.setTextSize(20);
+                  value.setTextColor(textPrimary);
+                  value.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  labels.addView(value, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER_HORIZONTAL));
+                  box.addView(labels, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  IosSlider slider = new IosSlider(context, row.min, row.max, current, accent, switchOff);
+                  slider.setListener((v, finished) -> {
+                      value.setText(v + "%");
+                      if (finished) {
+                          NoraFeatures.setInt(row.key, v);
+                      }
+                  });
+                  box.addView(slider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, AndroidUtilities.dp(44)));
+                  return box;
+              }
+              // ------------------------------------------------------------------------------------------
+              // Small custom views: no dependency on Telegram internals
+              // ------------------------------------------------------------------------------------------
+              private static int blend(int from, int to, float t) {
+                  int a = (int) (Color.alpha(from) + (Color.alpha(to) - Color.alpha(from)) * t);
+                  int r = (int) (Color.red(from) + (Color.red(to) - Color.red(from)) * t);
+                  int g = (int) (Color.green(from) + (Color.green(to) - Color.green(from)) * t);
+                  int b = (int) (Color.blue(from) + (Color.blue(to) - Color.blue(from)) * t);
+                  return Color.argb(a, r, g, b);
+              }
+              private static class IosSwitch extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final int onColor;
+                  private final int offColor;
+                  private float progress;
+                  private boolean checked;
+                  private ValueAnimator animator;
+                  IosSwitch(Context context, int onColor, int offColor) {
+                      super(context);
+                      this.onColor = onColor;
+                      this.offColor = offColor;
+                      setClickable(false);
+                      setLayerType(LAYER_TYPE_SOFTWARE, null);
+                  }
+                  boolean isChecked() {
+                      return checked;
+                  }
+                  void setChecked(boolean value, boolean animate) {
+                      checked = value;
+                      if (animator != null) {
+                          animator.cancel();
+                      }
+                      float target = value ? 1f : 0f;
+                      if (!animate) {
+                          progress = target;
+                          invalidate();
+                          return;
+                      }
+                      animator = ValueAnimator.ofFloat(progress, target);
+                      animator.setDuration(200);
+                      animator.addUpdateListener(a -> {
+                          progress = (float) a.getAnimatedValue();
+                          invalidate();
+                      });
+                      animator.start();
+                  }
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      float w = getWidth();
+                      float h = getHeight();
+                      paint.setShadowLayer(0, 0, 0, 0);
+                      paint.setColor(blend(offColor, onColor, progress));
+                      canvas.drawRoundRect(0, 0, w, h, h / 2f, h / 2f, paint);
+                      float pad = AndroidUtilities.dp(2);
+                      float r = h / 2f - pad;
+                      float cx = pad + r + (w - 2 * pad - 2 * r) * progress;
+                      paint.setColor(0xFFFFFFFF);
+                      paint.setShadowLayer(AndroidUtilities.dp(2), 0, AndroidUtilities.dp(1), 0x40000000);
+                      canvas.drawCircle(cx, h / 2f, r, paint);
+                  }
+              }
+              private static class IosSlider extends View {
+                  interface Listener {
+                      void onChanged(int value, boolean finished);
+                  }
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  private final int min;
+                  private final int max;
+                  private final int fillColor;
+                  private final int trackColor;
+                  private int value;
+                  private Listener listener;
+                  IosSlider(Context context, int min, int max, int value, int fillColor, int trackColor) {
+                      super(context);
+                      this.min = min;
+                      this.max = max;
+                      this.value = Math.max(min, Math.min(max, value));
+                      this.fillColor = fillColor;
+                      this.trackColor = trackColor;
+                      setLayerType(LAYER_TYPE_SOFTWARE, null);
+                  }
+                  void setListener(Listener l) {
+                      listener = l;
+                  }
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      float pad = AndroidUtilities.dp(16);
+                      float left = pad;
+                      float right = getWidth() - pad;
+                      float cy = getHeight() / 2f;
+                      float half = AndroidUtilities.dp(1.75f);
+                      float frac = (value - min) / (float) (max - min);
+                      float x = left + (right - left) * frac;
+                      paint.setShadowLayer(0, 0, 0, 0);
+                      paint.setColor(trackColor);
+                      canvas.drawRoundRect(left, cy - half, right, cy + half, half, half, paint);
+                      paint.setColor(fillColor);
+                      canvas.drawRoundRect(left, cy - half, x, cy + half, half, half, paint);
+                      paint.setColor(0xFFFFFFFF);
+                      paint.setShadowLayer(AndroidUtilities.dp(3), 0, AndroidUtilities.dp(1), 0x55000000);
+                      canvas.drawCircle(x, cy, AndroidUtilities.dp(15), paint);
+                  }
+                  private void update(float touchX, boolean finished) {
+                      float pad = AndroidUtilities.dp(16);
+                      float frac = (touchX - pad) / Math.max(1f, getWidth() - 2 * pad);
+                      frac = Math.max(0f, Math.min(1f, frac));
+                      value = min + Math.round(frac * (max - min));
+                      invalidate();
+                      if (listener != null) {
+                          listener.onChanged(value, finished);
+                      }
+                  }
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      switch (e.getActionMasked()) {
+                          case MotionEvent.ACTION_DOWN:
+                              if (getParent() != null) {
+                                  getParent().requestDisallowInterceptTouchEvent(true);
+                              }
+                              update(e.getX(), false);
+                              return true;
+                          case MotionEvent.ACTION_MOVE:
+                              update(e.getX(), false);
+                              return true;
+                          case MotionEvent.ACTION_UP:
+                              update(e.getX(), true);
+                              return true;
+                          case MotionEvent.ACTION_CANCEL:
+                              if (listener != null) {
+                                  listener.onChanged(value, true);
+                              }
+                              return true;
+                          default:
+                              return super.onTouchEvent(e);
+                      }
+                  }
+              }
+              private static class MagnifierView extends View {
+                  private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  MagnifierView(Context context, int color) {
+                      super(context);
+                      paint.setColor(color);
+                      paint.setStyle(Paint.Style.STROKE);
+                      paint.setStrokeCap(Paint.Cap.ROUND);
+                      paint.setStrokeWidth(AndroidUtilities.dp(2));
+                  }
+                  @Override
+                  protected void onDraw(Canvas canvas) {
+                      float s = Math.min(getWidth(), getHeight());
+                      float r = s * 0.34f;
+                      float c = s * 0.42f;
+                      canvas.drawCircle(c, c, r, paint);
+                      float a = c + r * 0.72f;
+                      canvas.drawLine(a, a, s * 0.9f, s * 0.9f, paint);
+                  }
               }
           }
           NORA_SETTINGS_EOF
           cat > /tmp/nora/apply-nora-android.py <<'NORA_PY_EOF'
           #!/usr/bin/env python3
           """Turns a checkout of DrKLO/Telegram into the Face Gram Android app.
-
           Usage: apply-nora-android.py <telegram-checkout-dir> <dir-with-the-new-java-files>
           Environment: NORA_APP_ID, NORA_APP_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH
-
           Every required edit is anchor-checked: the text to replace must occur EXACTLY once, otherwise the
           script stops with the file and the missing anchor, and nothing half-applied is built.
           Optional ("soft") edits are skipped with a WARN line when their anchor is not found exactly once.
@@ -639,15 +1079,11 @@ jobs:
           import re
           import shutil
           import sys
-
           root, nora_dir = sys.argv[1], sys.argv[2]
           JAVA = "TMessagesProj/src/main/java/org/telegram"
-
-
+          SKIPPED = []
           def path(rel):
               return os.path.join(root, rel)
-
-
           def edit(rel, old, new, what):
               p = path(rel)
               text = open(p, encoding="utf-8").read()
@@ -659,23 +1095,47 @@ jobs:
                   sys.exit(1)
               open(p, "w", encoding="utf-8").write(text.replace(old, new))
               print(f"ok   [{what}] {rel}")
-
-
           def soft_edit_regex(rel, pattern, repl, what):
               p = path(rel)
               if not os.path.isfile(p):
                   print(f"WARN [{what}] skipped: {rel} not found")
+                  SKIPPED.append(what)
                   return False
               text = open(p, encoding="utf-8").read()
               n = len(re.findall(pattern, text))
               if n != 1:
                   print(f"WARN [{what}] skipped: pattern found {n} times in {rel} (need exactly 1)")
+                  SKIPPED.append(what)
                   return False
               open(p, "w", encoding="utf-8").write(re.sub(pattern, repl, text, count=1))
               print(f"ok   [{what}] {rel}")
               return True
-
-
+          def soft_method_entry(rel, header_pattern, inject, what, forbid_lambda=False):
+              """Inserts `inject` as the first statement of the one method whose header matches header_pattern."""
+              p = path(rel)
+              if not os.path.isfile(p):
+                  print(f"WARN [{what}] skipped: {rel} not found")
+                  SKIPPED.append(what)
+                  return False
+              text = open(p, encoding="utf-8").read()
+              found = list(re.finditer(header_pattern, text))
+              if len(found) != 1:
+                  print(f"WARN [{what}] skipped: header found {len(found)} times in {rel} (need exactly 1)")
+                  SKIPPED.append(what)
+                  return False
+              m = found[0]
+              if forbid_lambda:
+                  # A reassigned parameter cannot be captured by a lambda or an inner class: check the body.
+                  end = text.find("\n    }\n", m.end())
+                  body = text[m.end():end if end != -1 else m.end() + 6000]
+                  if "->" in body or "new Runnable(" in body or "new Thread(" in body:
+                      print(f"WARN [{what}] skipped: method body uses lambdas, parameter cannot be reassigned safely")
+                      SKIPPED.append(what)
+                      return False
+              text = text[:m.end()] + inject + text[m.end():]
+              open(p, "w", encoding="utf-8").write(text)
+              print(f"ok   [{what}] {rel}")
+              return True
           # 1. The new classes -------------------------------------------------------------------------
           for name, sub in (
               ("NoraFeatures.java", "messenger"),
@@ -684,7 +1144,6 @@ jobs:
           ):
               shutil.copyfile(os.path.join(nora_dir, name), path(f"{JAVA}/{sub}/{name}"))
               print(f"ok   [{name} added to org/telegram/{sub}]")
-
           # 2. Own package id (so the app installs next to Telegram) -----------------------------------
           app_id = os.environ["NORA_APP_ID"]
           edit(
@@ -693,7 +1152,6 @@ jobs:
               f'defaultConfig.applicationId = "{app_id}"',
               "package id",
           )
-
           # 2b. Firebase config. The Google Services Gradle plugin refuses to build unless
           # google-services.json has a client whose package_name equals the app's package id.
           # Keep one client and give it our id. Google push notifications are not available;
@@ -720,7 +1178,6 @@ jobs:
           data["client"] = [chosen]
           json.dump(data, open(gs, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
           print(f"ok   [google-services] one client kept, package_name = {app_id}")
-
           # 3. App name ---------------------------------------------------------------------------------
           name = os.environ["NORA_APP_NAME"]
           edit(
@@ -729,7 +1186,6 @@ jobs:
               f'<string name="AppName">{name}</string>',
               "app name",
           )
-
           # 4. Own API keys -----------------------------------------------------------------------------
           api_id, api_hash = os.environ["TELEGRAM_API_ID"], os.environ["TELEGRAM_API_HASH"]
           if not api_id.isdigit() or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
@@ -743,7 +1199,6 @@ jobs:
               f'public static String APP_HASH = "{api_hash}";',
               "api_hash",
           )
-
           # 5. "Face Gram" menu item in Settings (three-dot menu, next to "Log out") ----------------------
           st = f"{JAVA}/ui/SettingsActivity.java"
           edit(
@@ -765,7 +1220,6 @@ jobs:
               "                }\n",
               "settings menu click",
           )
-
           # 6. "Profile info" item in the user profile menu ------------------------------------------------
           pa = f"{JAVA}/ui/ProfileActivity.java"
           edit(
@@ -782,6 +1236,7 @@ jobs:
               "            }\n"
               "            if (org.telegram.messenger.NoraFeatures.profileInfoEnabled()) {\n"
               '                otherItem.addSubItem(3001, R.drawable.msg_edit, "Информация (Face Gram)");\n'
+              '                otherItem.addSubItem(3002, R.drawable.msg_edit, "Подарки Face Gram (локально)");\n'
               "            }\n"
               "            if (UserObject.isUserSelf(user)) {\n"
               "                if (myProfile) {\n",
@@ -792,10 +1247,11 @@ jobs:
               "                } else if (id == add_shortcut) {\n",
               "                } else if (id == 3001) {\n"
               "                    org.telegram.messenger.NoraFeatures.showProfileInfo(getParentActivity(), getMessagesController().getUser(userId));\n"
+              "                } else if (id == 3002) {\n"
+              "                    org.telegram.messenger.NoraFeatures.showLocalGifts(getParentActivity(), getMessagesController().getUser(userId));\n"
               "                } else if (id == add_shortcut) {\n",
               "profile menu click",
           )
-
           # 7. Ghost mode -------------------------------------------------------------------------------
           mc = f"{JAVA}/messenger/MessagesController.java"
           edit(
@@ -822,7 +1278,6 @@ jobs:
               "            if (!ignoreSetOnline && !NoraFeatures.ghostOnline() && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {\n",
               "ghost: online",
           )
-
           # 8. Snow: early start from Application.onCreate (optional; the snow also starts by itself
           #    the first time any Face Gram switch is read, so skipping this only delays it a little)
           soft_edit_regex(
@@ -831,10 +1286,40 @@ jobs:
               r"\1        try {\n            NoraFeatures.onAppCreate(this);\n        } catch (Throwable ignore) {\n        }\n",
               "snow: early start in Application.onCreate",
           )
-
-          print("ALL FACE GRAM EDITS APPLIED")
+          # 9. Photos (optional edits: a mismatch skips the feature, it never breaks the build) ----------
+          soft_method_entry(
+              f"{JAVA}/messenger/AndroidUtilities.java",
+              r"public static int getPhotoSize\(\) \{\n",
+              "        if (NoraFeatures.bigPhotos()) {\n            return 2560;\n        }\n",
+              "photos: 2560px limit",
+          )
+          soft_method_entry(
+              f"{JAVA}/messenger/ImageLoader.java",
+              r"(?:private|public) static TLRPC\.PhotoSize scaleAndSaveImageInternal\([^{)]*, int quality,[^{)]*\)[^{]*\{\n",
+              "        quality = NoraFeatures.photoQuality(quality);\n",
+              "photos: jpeg quality",
+              forbid_lambda=True,
+          )
+          # 10. Ask before calling (optional) ---------------------------------------------------------------
+          soft_method_entry(
+              f"{JAVA}/ui/Components/voip/VoIPHelper.java",
+              r"public static void startCall\(TLRPC\.User user, boolean videoCall, boolean canVideoCall, (?:final )?Activity activity, TLRPC\.UserFull userFull, AccountInstance accountInstance\) \{\n",
+              "        if (org.telegram.messenger.NoraFeatures.callConfirmNeeded(activity, user)) {\n"
+              "            final TLRPC.User nrU = user;\n"
+              "            final boolean nrV = videoCall;\n"
+              "            final boolean nrC = canVideoCall;\n"
+              "            final Activity nrA = activity;\n"
+              "            final TLRPC.UserFull nrF = userFull;\n"
+              "            final AccountInstance nrI = accountInstance;\n"
+              "            org.telegram.messenger.NoraFeatures.confirmCall(nrA, nrU, nrV, () -> startCall(nrU, nrV, nrC, nrA, nrF, nrI));\n"
+              "            return;\n"
+              "        }\n",
+              "calls: confirm before calling",
+          )
+          print("ALL REQUIRED FACE GRAM EDITS APPLIED")
+          if SKIPPED:
+              print("OPTIONAL EDITS SKIPPED (anchor not found): " + ", ".join(SKIPPED))
           NORA_PY_EOF
-
       - name: Turn Telegram into Face Gram (package id, name, API keys, features)
         env:
           TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
@@ -843,7 +1328,6 @@ jobs:
           set -eu
           [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ] || { echo "FAIL: secrets TELEGRAM_API_ID / TELEGRAM_API_HASH are not set in this repository"; exit 1; }
           python3 /tmp/nora/apply-nora-android.py tg /tmp/nora
-
       - name: Build
         working-directory: tg
         env:
@@ -851,7 +1335,6 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon :TMessagesProj_App:assembleAfatRelease
-
       - name: Check the package id of the APK
         run: |
           set -eu
@@ -862,7 +1345,6 @@ jobs:
           PKG="$("$AAPT" dump badging "$APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
           [ "$PKG" = "$NORA_APP_ID" ] || { echo "FAIL: package is '$PKG', expected '$NORA_APP_ID'"; exit 1; }
           echo "OK: package id is $PKG (does not collide with Telegram)"
-
       - uses: actions/upload-artifact@v4
         if: always()
         with:
