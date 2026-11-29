@@ -1,0 +1,48 @@
+name: Recon Android sources
+
+# Takes NO build time (about 1 minute). It only copies a few source files of Telegram Android
+# into one downloadable archive, so the Nora features can be written against the real code
+# instead of guessed. Run it once, download the artifact "nora-source-files" and send it to Claude.
+
+on:
+  workflow_dispatch:
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Clone Telegram Android (no submodules needed)
+        run: git clone --depth 1 https://github.com/DrKLO/Telegram.git tg
+
+      - name: Collect the files
+        working-directory: tg
+        run: |
+          set -u
+          mkdir -p ../collected
+          git log -1 --format='commit %H%ndate   %cd%nsubject %s' | tee ../collected/UPSTREAM-COMMIT.txt
+          for f in \
+            TMessagesProj_App/build.gradle \
+            TMessagesProj_App/AndroidManifest.xml \
+            TMessagesProj/build.gradle \
+            TMessagesProj/src/main/AndroidManifest.xml \
+            TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java \
+            TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java \
+            TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java \
+            TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java \
+            TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java \
+            TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java \
+            TMessagesProj/src/main/res/values/strings.xml ; do
+            if [ -f "$f" ]; then
+              mkdir -p "../collected/$(dirname "$f")"
+              cp "$f" "../collected/$f"
+            else
+              echo "MISSING: $f" | tee -a ../collected/MISSING.txt
+            fi
+          done
+          du -sh ../collected
+          find ../collected -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nora-source-files
+          path: collected
