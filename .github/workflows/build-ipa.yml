@@ -148,6 +148,11 @@ jobs:
           # The visual profile state is rendered in Telegram's profile screen by this
           # anchor-checked post-patch, after the base PampGram patch is in place.
           python3 ../pampgram/mod/apply-profile-visuals.py
+          # Face Gram fix: the mod script assigns resource.datacenterId (Int) to an Int32
+          # variable, which Swift refuses ("cannot assign value of type 'Int' to type 'Int32'").
+          # The script lives inside the Nora zip, so it is corrected here, before it runs.
+          perl -pi -e 's/pgDatacenter = resource\.datacenterId/pgDatacenter = Int32(clamping: resource.datacenterId)/' ../pampgram/mod/apply-profile-info.py
+          grep -q 'Int32(clamping: resource.datacenterId)' ../pampgram/mod/apply-profile-info.py
           python3 ../pampgram/mod/apply-profile-info.py
           ls -1 submodules/TelegramUI/Components/PampGram
 
