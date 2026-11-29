@@ -320,6 +320,36 @@ jobs:
               "package id",
           )
 
+          # 2b. Firebase config. The Google Services Gradle plugin refuses to build unless
+          # google-services.json has a client whose package_name equals the app's package id
+          # ("No matching client found for package name ..."). Keep one client and give it our id.
+          # Telegram's push project will not accept this app (different signature), so Google push
+          # notifications are not available in Nora; messages still arrive while the app is running.
+          import json
+
+          gs = path("TMessagesProj_App/google-services.json")
+          if not os.path.isfile(gs):
+              print("FAIL [google-services]: TMessagesProj_App/google-services.json not found")
+              sys.exit(1)
+          data = json.load(open(gs, encoding="utf-8"))
+          clients = data.get("client")
+          if not isinstance(clients, list) or not clients:
+              print("FAIL [google-services]: no 'client' list in google-services.json")
+              sys.exit(1)
+          chosen = None
+          for c in clients:
+              pkg = c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              if pkg:
+                  chosen = c
+                  break
+          if chosen is None:
+              print("FAIL [google-services]: no client with android_client_info.package_name")
+              sys.exit(1)
+          chosen["client_info"]["android_client_info"]["package_name"] = app_id
+          data["client"] = [chosen]
+          json.dump(data, open(gs, "w", encoding="utf-8"), indent=2, ensure_ascii=False)
+          print(f"ok   [google-services] one client kept, package_name = {app_id}")
+
           # 3. App name ---------------------------------------------------------------------------------
           name = os.environ["NORA_APP_NAME"]
           edit(
