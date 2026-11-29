@@ -357,6 +357,96 @@ jobs:
                           .setNegativeButton("Закрыть", null)
                           .show();
               }
+              // Local PampGram-style economy. These counters are play-money values stored only on this device.
+              private static final String KEY_FAKE_STARS = "pamp_fake_stars";
+              private static final String KEY_FAKE_TON = "pamp_fake_ton";
+              private static final String KEY_FAKE_RUB = "pamp_fake_rub";
+              private static final String KEY_LOCAL_LEDGER = "pamp_local_ledger";
+              private static long localBalance(String key, long fallback) {
+                  try { return Math.max(0L, prefs().getLong(key, fallback)); } catch (Throwable e) { return fallback; }
+              }
+              private static void addLocalLedger(String line) {
+                  try {
+                      String old = prefs().getString(KEY_LOCAL_LEDGER, "");
+                      String next = (line + "\n" + (old == null ? "" : old)).trim();
+                      String[] lines = next.split("\n");
+                      StringBuilder out = new StringBuilder();
+                      for (int i = 0; i < Math.min(lines.length, 100); i++) {
+                          if (i > 0) out.append('\n');
+                          out.append(lines[i]);
+                      }
+                      prefs().edit().putString(KEY_LOCAL_LEDGER, out.toString()).apply();
+                  } catch (Throwable ignore) { }
+              }
+              public static void showLocalEconomy(final Activity activity) {
+                  if (activity == null) return;
+                  final long stars = localBalance(KEY_FAKE_STARS, 50000L);
+                  final long ton = localBalance(KEY_FAKE_TON, 0L);
+                  final long rub = localBalance(KEY_FAKE_RUB, 0L);
+                  String ledger = prefs().getString(KEY_LOCAL_LEDGER, "");
+                  String msg = "Локальные значения PampGram\n\nStars: " + stars + " ⭐\nTON: " + String.format(java.util.Locale.US, "%.4f", ton / 1000000000.0) + " TON\nРубли: " + String.format(java.util.Locale.US, "%.2f", rub / 100.0) + " ₽\n\nЭто тестовые значения только на этом устройстве. Реальные балансы Telegram и TON не меняются.\n\nПоследние операции:\n" + ((ledger == null || ledger.isEmpty()) ? "Пока нет операций" : ledger);
+                  new AlertDialog.Builder(activity).setTitle("Баланс PampGram").setMessage(msg)
+                      .setPositiveButton("Изменить балансы", (d, w) -> editLocalBalances(activity))
+                      .setNeutralButton("История", (d, w) -> showLocalLedger(activity))
+                      .setNegativeButton("Закрыть", null).show();
+              }
+              private static void editLocalBalances(final Activity activity) {
+                  final android.widget.LinearLayout box = new android.widget.LinearLayout(activity);
+                  box.setOrientation(android.widget.LinearLayout.VERTICAL);
+                  box.setPadding(48, 8, 48, 0);
+                  final android.widget.EditText stars = new android.widget.EditText(activity);
+                  stars.setSingleLine(true); stars.setInputType(2); stars.setHint("Stars (по умолчанию 50000)");
+                  stars.setText(String.valueOf(localBalance(KEY_FAKE_STARS, 50000L))); box.addView(stars);
+                  final android.widget.EditText ton = new android.widget.EditText(activity);
+                  ton.setSingleLine(true); ton.setInputType(8194); ton.setHint("TON");
+                  ton.setText(String.format(java.util.Locale.US, "%.4f", localBalance(KEY_FAKE_TON, 0L) / 1000000000.0)); box.addView(ton);
+                  final android.widget.EditText rub = new android.widget.EditText(activity);
+                  rub.setSingleLine(true); rub.setInputType(8194); rub.setHint("Рубли");
+                  rub.setText(String.format(java.util.Locale.US, "%.2f", localBalance(KEY_FAKE_RUB, 0L) / 100.0)); box.addView(rub);
+                  new AlertDialog.Builder(activity).setTitle("Редактор локальных балансов").setView(box)
+                      .setPositiveButton("Сохранить", (d, w) -> {
+                          try {
+                              long sv = Math.max(0L, Long.parseLong(stars.getText().toString().trim()));
+                              double tv = Math.max(0.0, Double.parseDouble(ton.getText().toString().replace(',', '.').trim()));
+                              double rv = Math.max(0.0, Double.parseDouble(rub.getText().toString().replace(',', '.').trim()));
+                              prefs().edit().putLong(KEY_FAKE_STARS, sv).putLong(KEY_FAKE_TON, Math.round(tv * 1000000000.0)).putLong(KEY_FAKE_RUB, Math.round(rv * 100.0)).apply();
+                              addLocalLedger("Корректировка баланса · " + new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(new java.util.Date()));
+                              Toast.makeText(activity, "Локальные значения сохранены", Toast.LENGTH_SHORT).show();
+                          } catch (Throwable e) { Toast.makeText(activity, "Проверь введённые числа", Toast.LENGTH_SHORT).show(); }
+                      }).setNegativeButton("Отмена", null).show();
+              }
+              private static void showLocalLedger(Activity activity) {
+                  String ledger = prefs().getString(KEY_LOCAL_LEDGER, "");
+                  new AlertDialog.Builder(activity).setTitle("История операций")
+                      .setMessage(ledger == null || ledger.isEmpty() ? "История пока пуста." : ledger)
+                      .setPositiveButton("Очистить", (d, w) -> prefs().edit().remove(KEY_LOCAL_LEDGER).apply())
+                      .setNegativeButton("Закрыть", null).show();
+              }
+              public static void showPhantomGiftShop(final Activity activity, final TLRPC.User recipient) {
+                  if (activity == null || recipient == null) return;
+                  final String[] gifts = {"🌹 Роза — 100 ⭐", "🎁 Подарок — 250 ⭐", "💎 Алмаз — 500 ⭐", "🏆 Кубок — 1000 ⭐", "🚀 Ракета — 2500 ⭐"};
+                  final long[] prices = {100L, 250L, 500L, 1000L, 2500L};
+                  new AlertDialog.Builder(activity).setTitle("Фантом-подарки · " + UserObject.getUserName(recipient))
+                      .setItems(gifts, (dialog, which) -> {
+                          long balance = localBalance(KEY_FAKE_STARS, 50000L);
+                          long price = prices[which];
+                          if (balance < price) {
+                              new AlertDialog.Builder(activity).setTitle("Недостаточно локальных Stars")
+                                  .setMessage("Нужно " + price + " ⭐. Доступно " + balance + " ⭐. Изменить тестовый баланс?")
+                                  .setPositiveButton("Изменить", (d, w) -> editLocalBalances(activity)).setNegativeButton("Отмена", null).show();
+                              return;
+                          }
+                          String key = "local_gifts_" + recipient.id;
+                          String old = prefs().getString(key, "");
+                          String entry = gifts[which] + " · ФАНТОМ · " + new java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(new java.util.Date());
+                          String updated = (old == null || old.isEmpty()) ? entry : entry + "\n" + old;
+                          prefs().edit().putLong(KEY_FAKE_STARS, balance - price).putString(key, updated).apply();
+                          addLocalLedger("−" + price + " ⭐ · Фантом-подарок для " + UserObject.getUserName(recipient));
+                          new AlertDialog.Builder(activity).setTitle("Подарок добавлен локально")
+                              .setMessage(entry + "\n\nЗапись появилась в локальной коллекции этого профиля. Это не NFT и не отправка через Telegram.")
+                              .setPositiveButton("ОК", null).show();
+                      }).setNegativeButton("Отмена", null).show();
+              }
               /** Local gift showcase. These entries are saved only on this device and are not sent to Telegram. */
               public static void showLocalGifts(final Activity activity, final TLRPC.User user) {
                   if (activity == null || user == null) return;
@@ -581,6 +671,8 @@ jobs:
           import android.widget.TextView;
           import org.telegram.messenger.AndroidUtilities;
           import org.telegram.messenger.NoraFeatures;
+          import org.telegram.messenger.UserConfig;
+          import org.telegram.tgnet.TLRPC;
           import org.telegram.messenger.R;
           import org.telegram.ui.ActionBar.ActionBar;
           import org.telegram.ui.ActionBar.BaseFragment;
@@ -594,6 +686,7 @@ jobs:
           public class NoraSettingsActivity extends BaseFragment {
               private static final int TOGGLE = 0;
               private static final int SLIDER = 1;
+              private static final int ACTION = 2;
               private static class Row {
                   int type;
                   String key;
@@ -644,6 +737,9 @@ jobs:
                   g.rows.add(r);
                   return r;
               }
+              private Row action(Group g, String key, String title) {
+                  Row r = new Row(); r.type = ACTION; r.key = key; r.title = title; g.rows.add(r); return r;
+              }
               private void buildModel() {
                   groups.clear();
                   Group g = group("ВИД", "Падающие снежинки поверх всего приложения. Касания они не перехватывают.");
@@ -660,7 +756,9 @@ jobs:
                   toggle(g, NoraFeatures.KEY_PROFILE_DC, "Показать дата-центр (DC)", true);
                   toggle(g, NoraFeatures.KEY_PROFILE_REG, "Показать дату регистрации", true);
                   toggle(g, NoraFeatures.KEY_VISUAL_ANON_NUMBER, "Визуальный номер +888 (только мой профиль)", false);
-                  g = group("ПОДАРКИ", "Локальная коллекция подарков для профилей. Записи хранятся только на этом устройстве и не отправляются в Telegram.");
+                  g = group("ПОДАРКИ И БАЛАНСЫ", "Локальная экономика PampGram: фантом-подарки, тестовые Stars/TON/рубли и история. Не влияет на настоящие активы Telegram.");
+                  action(g, "local_economy", "Баланс и история операций");
+                  action(g, "phantom_catalog", "Каталог фантом-подарков");
                   g = group(null, "Face Gram запросит подтверждение перед совершением звонка.");
                   toggle(g, NoraFeatures.KEY_CALL_CONFIRM, "Подтверждение вызова", true);
                   g = group("ФОТОГРАФИИ", "Качество исходящих фото. 80% — как в обычном Telegram.");
@@ -798,8 +896,8 @@ jobs:
                               cardView.addView(d, dlp);
                           }
                           Row r = rows.get(i);
-                          cardView.addView(r.type == SLIDER ? sliderRow(context, r) : toggleRow(context, r),
-                                  new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                          View rowView = r.type == SLIDER ? sliderRow(context, r) : (r.type == ACTION ? actionRow(context, r) : toggleRow(context, r));
+                          cardView.addView(rowView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                       }
                       content.addView(cardView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
                       if (g.footer != null && q.length() == 0) {
@@ -833,6 +931,21 @@ jobs:
                   s.addState(new int[]{android.R.attr.state_pressed}, new ColorDrawable(pressed));
                   s.addState(new int[]{}, new ColorDrawable(0));
                   return s;
+              }
+              private View actionRow(Context context, final Row row) {
+                  TextView tv = new TextView(context);
+                  tv.setText(row.title + "  ›"); tv.setTextSize(17); tv.setTextColor(accent);
+                  tv.setGravity(Gravity.CENTER_VERTICAL); tv.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(16), AndroidUtilities.dp(16), AndroidUtilities.dp(16));
+                  tv.setBackground(pressable());
+                  tv.setOnClickListener(v -> {
+                      if ("local_economy".equals(row.key)) NoraFeatures.showLocalEconomy(getParentActivity());
+                      else if ("phantom_catalog".equals(row.key)) {
+                          TLRPC.User self = UserConfig.getInstance(UserConfig.selectedAccount).getCurrentUser();
+                          if (self != null) NoraFeatures.showPhantomGiftShop(getParentActivity(), self);
+                          else NoraFeatures.showLocalEconomy(getParentActivity());
+                      }
+                  });
+                  return tv;
               }
               private View toggleRow(Context context, final Row row) {
                   LinearLayout line = new LinearLayout(context);
@@ -1236,7 +1349,8 @@ jobs:
               "            }\n"
               "            if (org.telegram.messenger.NoraFeatures.profileInfoEnabled()) {\n"
               '                otherItem.addSubItem(3001, R.drawable.msg_edit, "Информация (Face Gram)");\n'
-              '                otherItem.addSubItem(3002, R.drawable.msg_edit, "Подарки Face Gram (локально)");\n'
+              '                otherItem.addSubItem(3002, R.drawable.msg_edit, "Фантом-подарки Face Gram");\n'
+              '                otherItem.addSubItem(3003, R.drawable.msg_edit, "Коллекция Face Gram");\n'
               "            }\n"
               "            if (UserObject.isUserSelf(user)) {\n"
               "                if (myProfile) {\n",
@@ -1248,9 +1362,23 @@ jobs:
               "                } else if (id == 3001) {\n"
               "                    org.telegram.messenger.NoraFeatures.showProfileInfo(getParentActivity(), getMessagesController().getUser(userId));\n"
               "                } else if (id == 3002) {\n"
+              "                    org.telegram.messenger.NoraFeatures.showPhantomGiftShop(getParentActivity(), getMessagesController().getUser(userId));\n"
+              "                } else if (id == 3003) {\n"
               "                    org.telegram.messenger.NoraFeatures.showLocalGifts(getParentActivity(), getMessagesController().getUser(userId));\n"
               "                } else if (id == add_shortcut) {\n",
               "profile menu click",
+          )
+          # 6b. Show the visual +888 in the actual phone row of the owner's profile.
+          #     This changes only the rendered text; Telegram's real phone remains unchanged.
+          soft_edit_regex(
+              pa,
+              r'(?m)^\s*isFragmentPhoneNumber = phoneNumber != null && phoneNumber\.matches\("888\\d\{8\}"\);$',
+              '                        if (user != null && UserObject.isUserSelf(user) && org.telegram.messenger.NoraFeatures.get(org.telegram.messenger.NoraFeatures.KEY_VISUAL_ANON_NUMBER, false)) {\n'
+              '                            text = "+888";\n'
+              '                            phoneNumber = null;\n'
+              '                        }\n'
+              '                        isFragmentPhoneNumber = phoneNumber != null && phoneNumber.matches("888\\d{8}");',
+              "profile: render visual +888 in own profile",
           )
           # 7. Ghost mode -------------------------------------------------------------------------------
           mc = f"{JAVA}/messenger/MessagesController.java"
