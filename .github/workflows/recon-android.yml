@@ -1,48 +1,464 @@
-name: Recon Android sources
-
-# Takes NO build time (about 1 minute). It only copies a few source files of Telegram Android
-# into one downloadable archive, so the Nora features can be written against the real code
-# instead of guessed. Run it once, download the artifact "nora-source-files" and send it to Claude.
+name: Build APK
 
 on:
   workflow_dispatch:
 
-jobs:
-  recon:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Clone Telegram Android (no submodules needed)
-        run: git clone --depth 1 https://github.com/DrKLO/Telegram.git tg
+env:
+  # The Android package id. It must differ from Telegram's, otherwise the phone treats the app
+  # as Telegram itself (installing it replaces Telegram instead of living next to it).
+  # Decide it before you give the app to people: changing it later forces everyone to reinstall.
+  NORA_APP_ID: app.nora.messenger
+  NORA_APP_NAME: Нора
+  # The Telegram Android commit the Nora edits were written and checked against
+  # ("update to 13.2.2 (7303)"). Pinned so that upstream changes cannot break the build.
+  TELEGRAM_ANDROID_COMMIT: 21f7d109da6ab3506c9e9577f98c6a38771ab335
 
-      - name: Collect the files
-        working-directory: tg
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Get Telegram Android at the pinned commit
         run: |
-          set -u
-          mkdir -p ../collected
-          git log -1 --format='commit %H%ndate   %cd%nsubject %s' | tee ../collected/UPSTREAM-COMMIT.txt
-          for f in \
-            TMessagesProj_App/build.gradle \
-            TMessagesProj_App/AndroidManifest.xml \
-            TMessagesProj/build.gradle \
-            TMessagesProj/src/main/AndroidManifest.xml \
-            TMessagesProj/src/main/java/org/telegram/messenger/BuildVars.java \
-            TMessagesProj/src/main/java/org/telegram/ui/ProfileActivity.java \
-            TMessagesProj/src/main/java/org/telegram/ui/SettingsActivity.java \
-            TMessagesProj/src/main/java/org/telegram/messenger/MessagesController.java \
-            TMessagesProj/src/main/java/org/telegram/messenger/SendMessagesHelper.java \
-            TMessagesProj/src/main/java/org/telegram/messenger/ApplicationLoader.java \
-            TMessagesProj/src/main/res/values/strings.xml ; do
-            if [ -f "$f" ]; then
-              mkdir -p "../collected/$(dirname "$f")"
-              cp "$f" "../collected/$f"
-            else
-              echo "MISSING: $f" | tee -a ../collected/MISSING.txt
-            fi
-          done
-          du -sh ../collected
-          find ../collected -type f | sort
+          set -euo pipefail
+          git init -q tg
+          git -C tg remote add origin https://github.com/DrKLO/Telegram.git
+          git -C tg fetch --depth 1 origin "$TELEGRAM_ANDROID_COMMIT"
+          git -C tg checkout --quiet FETCH_HEAD
+          # The repo uses git submodules (TMessagesProj_Modules etc.).
+          git -C tg submodule update --init --recursive --depth 1
+          git -C tg log -1 --format='checked out %H  %s'
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # The runner already has the Android SDK. Accept licenses and install the NDK/SDK
+      # versions that Telegram's README asks for (NDK 27.2.12479018, SDK 36).
+      - name: Install Android SDK/NDK pieces
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
+          "$SDKM" "platforms;android-36" "ndk;27.2.12479018" || true
+
+      # ---- Nora: the two files below are written here so this single workflow file is all you
+      # ---- need to edit. NoraFeatures.java is the new code (settings dialog, Ghost switches,
+      # ---- profile info). apply-nora-android.py makes the anchor-checked edits in Telegram's
+      # ---- files and stops the build, naming the file, if any anchor is not found exactly once.
+      - name: Write the Nora files
+        run: |
+          mkdir -p /tmp/nora
+          cat > /tmp/nora/NoraFeatures.java <<'NORA_JAVA_EOF'
+          package org.telegram.messenger;
+
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.content.ClipData;
+          import android.content.ClipboardManager;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.widget.Toast;
+
+          import org.telegram.tgnet.TLRPC;
+
+          import java.util.ArrayList;
+          import java.util.Calendar;
+          import java.util.TimeZone;
+
+          /**
+           * Nora: local switches and small client-side features.
+           * Everything here is stored on the device and derived from data the client already has.
+           */
+          public class NoraFeatures {
+
+              private static final String PREFS = "nora_features";
+              private static final String KEY_GHOST_READ = "ghost_read";
+              private static final String KEY_GHOST_TYPING = "ghost_typing";
+              private static final String KEY_GHOST_ONLINE = "ghost_online";
+              private static final String KEY_PROFILE_INFO = "profile_info";
+
+              private static SharedPreferences prefs() {
+                  return ApplicationLoader.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+              }
+
+              private static boolean get(String key) {
+                  try {
+                      return prefs().getBoolean(key, false);
+                  } catch (Throwable e) {
+                      return false;
+                  }
+              }
+
+              /** Do not tell the server that messages were read. */
+              public static boolean ghostRead() {
+                  return get(KEY_GHOST_READ);
+              }
+
+              /** Do not send "typing..." and similar actions. */
+              public static boolean ghostTyping() {
+                  return get(KEY_GHOST_TYPING);
+              }
+
+              /** Do not mark the account as online. */
+              public static boolean ghostOnline() {
+                  return get(KEY_GHOST_ONLINE);
+              }
+
+              /** Show the "profile info" item in the profile menu. */
+              public static boolean profileInfoEnabled() {
+                  return get(KEY_PROFILE_INFO);
+              }
+
+              public static void showSettings(Activity activity) {
+                  if (activity == null) {
+                      return;
+                  }
+                  final String[] keys = {KEY_GHOST_READ, KEY_GHOST_TYPING, KEY_GHOST_ONLINE, KEY_PROFILE_INFO};
+                  final String[] names = {
+                          "Ghost: не отправлять «прочитано»",
+                          "Ghost: не показывать «печатает…»",
+                          "Ghost: всегда не в сети",
+                          "Информация о профиле (меню ⋮ в профиле)"
+                  };
+                  final boolean[] checked = new boolean[keys.length];
+                  for (int i = 0; i < keys.length; i++) {
+                      checked[i] = get(keys[i]);
+                  }
+                  new AlertDialog.Builder(activity)
+                          .setTitle("Нора")
+                          .setMultiChoiceItems(names, checked, (dialog, which, isChecked) -> {
+                              prefs().edit().putBoolean(keys[which], isChecked).apply();
+                          })
+                          .setPositiveButton("Готово", null)
+                          .show();
+              }
+
+              public static void showProfileInfo(Activity activity, TLRPC.User user) {
+                  if (activity == null || user == null) {
+                      return;
+                  }
+                  final String id = String.valueOf(user.id);
+                  StringBuilder sb = new StringBuilder();
+                  sb.append("Telegram ID: ").append(id).append("\n");
+                  Integer dc = null;
+                  if (user.photo != null && user.photo.dc_id != 0) {
+                      dc = user.photo.dc_id;
+                  }
+                  sb.append("Дата-центр: ").append(datacenterDescription(dc)).append("\n");
+                  sb.append("Регистрация: ").append(approximateRegistration(user.id)).append("\n");
+                  ArrayList<String> types = new ArrayList<>();
+                  if (user.bot) {
+                      types.add("бот");
+                  }
+                  if (user.premium) {
+                      types.add("Premium");
+                  }
+                  if (user.verified) {
+                      types.add("верифицирован");
+                  }
+                  if (user.scam) {
+                      types.add("скам");
+                  }
+                  if (user.fake) {
+                      types.add("фейк");
+                  }
+                  sb.append("Тип аккаунта: ").append(types.isEmpty() ? "обычный" : join(types)).append("\n\n");
+                  sb.append("Данные берутся из того, что клиент уже получил от Telegram. Дата регистрации — оценка по ID, не точное значение.");
+                  new AlertDialog.Builder(activity)
+                          .setTitle("Информация о профиле")
+                          .setMessage(sb.toString())
+                          .setPositiveButton("Копировать ID", (dialog, which) -> {
+                              ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                              if (cm != null) {
+                                  cm.setPrimaryClip(ClipData.newPlainText("id", id));
+                                  Toast.makeText(activity, "ID скопирован", Toast.LENGTH_SHORT).show();
+                              }
+                          })
+                          .setNegativeButton("Закрыть", null)
+                          .show();
+              }
+
+              private static String join(ArrayList<String> items) {
+                  StringBuilder sb = new StringBuilder();
+                  for (int i = 0; i < items.size(); i++) {
+                      if (i > 0) {
+                          sb.append(", ");
+                      }
+                      sb.append(items.get(i));
+                  }
+                  return sb.toString();
+              }
+
+              private static String datacenterDescription(Integer dc) {
+                  if (dc == null) {
+                      return "неизвестен (нет фото профиля)";
+                  }
+                  switch (dc) {
+                      case 1:
+                      case 3:
+                          return "DC" + dc + " · Майами";
+                      case 2:
+                      case 4:
+                          return "DC" + dc + " · Амстердам";
+                      case 5:
+                          return "DC" + dc + " · Сингапур";
+                      default:
+                          return "DC" + dc;
+                  }
+              }
+
+              // Reference points (user id -> registration time, unix seconds), same table as in the iOS build.
+              // Telegram does not send the real date, so the result is only an estimate.
+              private static final long[] ANCHOR_IDS = {
+                      2_768_409L, 7_679_610L, 11_538_514L, 15_835_244L, 23_646_077L, 38_015_510L, 44_634_663L,
+                      46_145_305L, 54_845_238L, 63_263_518L, 101_260_938L, 111_220_210L, 116_812_045L,
+                      122_600_695L, 124_872_445L, 130_029_930L, 133_909_606L, 143_445_125L, 148_670_295L,
+                      152_079_341L, 171_295_414L, 181_783_990L, 222_021_233L, 225_034_354L, 278_941_742L,
+                      285_253_072L, 294_851_037L, 297_621_225L, 328_594_461L, 337_808_429L, 341_546_272L,
+                      352_940_995L, 369_669_043L, 400_169_472L, 805_158_066L, 1_974_255_900L,
+                      5_000_000_000L, 6_000_000_000L, 7_000_000_000L, 8_000_000_000L
+              };
+              private static final long[] ANCHOR_TIMES = {
+                      1_383_264_000L, 1_388_448_000L, 1_391_212_000L, 1_392_940_000L, 1_393_459_000L, 1_393_632_000L, 1_399_334_000L,
+                      1_400_198_000L, 1_411_257_000L, 1_414_454_000L, 1_425_600_000L, 1_429_574_000L, 1_437_696_000L,
+                      1_437_782_000L, 1_439_856_000L, 1_441_152_000L, 1_444_176_000L, 1_448_928_000L, 1_452_211_000L,
+                      1_453_420_000L, 1_457_481_000L, 1_460_246_000L, 1_465_344_000L, 1_466_208_000L, 1_473_465_000L,
+                      1_476_835_000L, 1_479_600_000L, 1_481_846_000L, 1_482_969_000L, 1_487_707_000L, 1_487_782_000L,
+                      1_487_894_000L, 1_490_918_000L, 1_501_459_000L, 1_563_208_000L, 1_634_000_000L,
+                      1_640_995_200L, 1_669_852_800L, 1_704_067_200L, 1_735_689_600L
+              };
+              // The last four points are rough: only the year is shown for them.
+              private static final int PRECISE_COUNT = 36;
+
+              private static final String[] MONTHS = {
+                      "январь", "февраль", "март", "апрель", "май", "июнь",
+                      "июль", "август", "сентябрь", "октябрь", "ноябрь", "декабрь"
+              };
+
+              private static String approximateRegistration(long userId) {
+                  if (userId <= 0) {
+                      return "—";
+                  }
+                  int n = ANCHOR_IDS.length;
+                  if (userId < ANCHOR_IDS[0]) {
+                      return "≈ 2013 г.";
+                  }
+                  if (userId >= ANCHOR_IDS[n - 1]) {
+                      return "≈ " + yearOf(ANCHOR_TIMES[n - 1]) + " г. или позже";
+                  }
+                  int index = 0;
+                  while (index + 1 < n && ANCHOR_IDS[index + 1] <= userId) {
+                      index++;
+                  }
+                  double ratio = (double) (userId - ANCHOR_IDS[index]) / (double) (ANCHOR_IDS[index + 1] - ANCHOR_IDS[index]);
+                  long time = ANCHOR_TIMES[index] + (long) (ratio * (ANCHOR_TIMES[index + 1] - ANCHOR_TIMES[index]));
+                  Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+                  c.setTimeInMillis(time * 1000L);
+                  int year = c.get(Calendar.YEAR);
+                  int month = c.get(Calendar.MONTH);
+                  if (index + 1 < PRECISE_COUNT) {
+                      return "≈ " + MONTHS[month] + " " + year;
+                  }
+                  return "≈ " + year + " г. (грубо)";
+              }
+
+              private static int yearOf(long time) {
+                  Calendar c = Calendar.getInstance(TimeZone.getTimeZone("UTC"));
+                  c.setTimeInMillis(time * 1000L);
+                  return c.get(Calendar.YEAR);
+              }
+          }
+          NORA_JAVA_EOF
+          cat > /tmp/nora/apply-nora-android.py <<'NORA_PY_EOF'
+          #!/usr/bin/env python3
+          """Turns a checkout of DrKLO/Telegram into the Nora Android app.
+
+          Usage: apply-nora-android.py <telegram-checkout-dir> <NoraFeatures.java>
+          Environment: NORA_APP_ID, NORA_APP_NAME, TELEGRAM_API_ID, TELEGRAM_API_HASH
+
+          Every edit is anchor-checked: the text to replace must occur EXACTLY once, otherwise the script
+          stops with the file and the missing anchor, and nothing half-applied is built.
+          """
+          import os
+          import re
+          import shutil
+          import sys
+
+          root, features = sys.argv[1], sys.argv[2]
+          JAVA = "TMessagesProj/src/main/java/org/telegram"
+
+
+          def path(rel):
+              return os.path.join(root, rel)
+
+
+          def edit(rel, old, new, what):
+              p = path(rel)
+              text = open(p, encoding="utf-8").read()
+              n = text.count(old)
+              if n != 1:
+                  print(f"FAIL [{what}]: anchor found {n} times (need exactly 1) in {rel}")
+                  print("--- anchor ---")
+                  print(old)
+                  sys.exit(1)
+              open(p, "w", encoding="utf-8").write(text.replace(old, new))
+              print(f"ok   [{what}] {rel}")
+
+
+          # 1. The new class ---------------------------------------------------------------------------
+          dst = path(f"{JAVA}/messenger/NoraFeatures.java")
+          shutil.copyfile(features, dst)
+          print("ok   [NoraFeatures.java added]")
+
+          # 2. Own package id (so the app installs next to Telegram) -----------------------------------
+          app_id = os.environ["NORA_APP_ID"]
+          edit(
+              "TMessagesProj_App/build.gradle",
+              "defaultConfig.applicationId = APP_PACKAGE",
+              f'defaultConfig.applicationId = "{app_id}"',
+              "package id",
+          )
+
+          # 3. App name ---------------------------------------------------------------------------------
+          name = os.environ["NORA_APP_NAME"]
+          edit(
+              "TMessagesProj/src/main/res/values/strings.xml",
+              '<string name="AppName">Telegram</string>',
+              f'<string name="AppName">{name}</string>',
+              "app name",
+          )
+
+          # 4. Own API keys -----------------------------------------------------------------------------
+          api_id, api_hash = os.environ["TELEGRAM_API_ID"], os.environ["TELEGRAM_API_HASH"]
+          if not api_id.isdigit() or not re.fullmatch(r"[0-9a-fA-F]{32}", api_hash):
+              print("FAIL [api keys]: TELEGRAM_API_ID must be digits and TELEGRAM_API_HASH 32 hex characters")
+              sys.exit(1)
+          bv = f"{JAVA}/messenger/BuildVars.java"
+          edit(bv, "public static int APP_ID = 4;", f"public static int APP_ID = {api_id};", "api_id")
+          edit(
+              bv,
+              'public static String APP_HASH = "014b35b6184100b085b0d0572f9b5103";',
+              f'public static String APP_HASH = "{api_hash}";',
+              "api_hash",
+          )
+
+          # 5. Nora menu item in Settings (three-dot menu, next to "Log out") ---------------------------
+          st = f"{JAVA}/ui/SettingsActivity.java"
+          edit(
+              st,
+              "        otherItem.addSubItem(2, R.drawable.msg_leave, getString(R.string.LogOut));\n",
+              "        otherItem.addSubItem(2, R.drawable.msg_leave, getString(R.string.LogOut));\n"
+              '        otherItem.addSubItem(3000, R.drawable.msg_edit, "Нора");\n',
+              "settings menu item",
+          )
+          edit(
+              st,
+              "                } else if (id == 2) {\n"
+              "                    presentSettingFragment(new LogoutActivity());\n"
+              "                }\n",
+              "                } else if (id == 2) {\n"
+              "                    presentSettingFragment(new LogoutActivity());\n"
+              "                } else if (id == 3000) {\n"
+              "                    org.telegram.messenger.NoraFeatures.showSettings(getParentActivity());\n"
+              "                }\n",
+              "settings menu click",
+          )
+
+          # 6. "Profile info" item in the user profile menu ------------------------------------------------
+          pa = f"{JAVA}/ui/ProfileActivity.java"
+          edit(
+              pa,
+              "            TLRPC.User user = getMessagesController().getUser(userId);\n"
+              "            if (user == null) {\n"
+              "                return;\n"
+              "            }\n"
+              "            if (UserObject.isUserSelf(user)) {\n"
+              "                if (myProfile) {\n",
+              "            TLRPC.User user = getMessagesController().getUser(userId);\n"
+              "            if (user == null) {\n"
+              "                return;\n"
+              "            }\n"
+              "            if (org.telegram.messenger.NoraFeatures.profileInfoEnabled()) {\n"
+              '                otherItem.addSubItem(3001, R.drawable.msg_edit, "Информация (Нора)");\n'
+              "            }\n"
+              "            if (UserObject.isUserSelf(user)) {\n"
+              "                if (myProfile) {\n",
+              "profile menu item",
+          )
+          edit(
+              pa,
+              "                } else if (id == add_shortcut) {\n",
+              "                } else if (id == 3001) {\n"
+              "                    org.telegram.messenger.NoraFeatures.showProfileInfo(getParentActivity(), getMessagesController().getUser(userId));\n"
+              "                } else if (id == add_shortcut) {\n",
+              "profile menu click",
+          )
+
+          # 7. Ghost mode -------------------------------------------------------------------------------
+          mc = f"{JAVA}/messenger/MessagesController.java"
+          # 7a. do not tell the server about reads (the chat still looks read on this device)
+          edit(
+              mc,
+              "    private void completeReadTask(ReadTask task) {\n",
+              "    private void completeReadTask(ReadTask task) {\n"
+              "        if (NoraFeatures.ghostRead()) {\n"
+              "            return;\n"
+              "        }\n",
+              "ghost: reads",
+          )
+          # 7b. no typing indicator
+          edit(
+              mc,
+              "    public boolean sendTyping(long dialogId, long threadMsgId, int action, String emojicon, int classGuid) {\n",
+              "    public boolean sendTyping(long dialogId, long threadMsgId, int action, String emojicon, int classGuid) {\n"
+              "        if (NoraFeatures.ghostTyping()) {\n"
+              "            return false;\n"
+              "        }\n",
+              "ghost: typing",
+          )
+          # 7c. stay offline
+          edit(
+              mc,
+              "            if (!ignoreSetOnline && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {\n",
+              "            if (!ignoreSetOnline && !NoraFeatures.ghostOnline() && getConnectionsManager().getPauseTime() == 0 && ApplicationLoader.isScreenOn && !ApplicationLoader.mainInterfacePausedStageQueue) {\n",
+              "ghost: online",
+          )
+
+          print("ALL NORA EDITS APPLIED")
+          NORA_PY_EOF
+
+      - name: Turn Telegram into Nora (package id, name, API keys, features)
+        env:
+          TELEGRAM_API_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TELEGRAM_API_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          set -eu
+          [ -n "$TELEGRAM_API_ID" ] && [ -n "$TELEGRAM_API_HASH" ] || { echo "FAIL: secrets TELEGRAM_API_ID / TELEGRAM_API_HASH are not set in this repository"; exit 1; }
+          python3 /tmp/nora/apply-nora-android.py tg /tmp/nora/NoraFeatures.java
+
+      - name: Build
+        working-directory: tg
+        env:
+          JAVA_TOOL_OPTIONS: -Dfile.encoding=UTF-8
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon :TMessagesProj_App:assembleAfatRelease
+
+      - name: Check the package id of the APK
+        run: |
+          set -eu
+          APK="$(find tg/TMessagesProj_App/build/outputs/apk -name '*.apk' | head -1)"
+          echo "APK: $APK"
+          AAPT="$(ls -1 $ANDROID_HOME/build-tools/*/aapt2 | sort -V | tail -1)"
+          "$AAPT" dump badging "$APK" | grep -E "^package:|application-label:" | head -3
+          PKG="$("$AAPT" dump badging "$APK" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")"
+          [ "$PKG" = "$NORA_APP_ID" ] || { echo "FAIL: package is '$PKG', expected '$NORA_APP_ID'"; exit 1; }
+          echo "OK: package id is $PKG (does not collide with Telegram)"
 
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
-          name: nora-source-files
-          path: collected
+          name: nora-apk
+          path: tg/TMessagesProj_App/build/outputs/apk/**/*.apk
+          if-no-files-found: warn
