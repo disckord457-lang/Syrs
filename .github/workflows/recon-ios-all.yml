@@ -1,0 +1,133 @@
+name: Recon iOS all
+
+# Ничего не собирает (около 10 минут, обычный Linux-раннер). Делает всё то же, что build-ipa.yml
+# до сборки (тот же коммит Telegram-iOS, тот же патч PampGram), и складывает в один архив все
+# файлы, нужные для функций Swiftgram и PampGram. Один запуск на все функции сразу.
+on:
+  workflow_dispatch: {}
+
+jobs:
+  recon:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          path: pampgram
+
+      - name: Take mod/ out of the Nora zip if needed
+        working-directory: pampgram
+        run: |
+          set -u
+          if [ ! -s mod/telegram-ios.patch ]; then
+            ZIP="$(ls -1 Nora*.zip 2>/dev/null | sort | tail -1 || true)"
+            if [ -n "$ZIP" ]; then
+              rm -rf /tmp/nora-zip && mkdir -p /tmp/nora-zip
+              unzip -q "$ZIP" -d /tmp/nora-zip
+              MODDIR="$(find /tmp/nora-zip -maxdepth 3 -type d -name mod | head -1)"
+              if [ -n "$MODDIR" ]; then rm -rf mod; cp -R "$MODDIR" mod; fi
+            fi
+          fi
+          ls -l mod/telegram-ios.patch
+
+      - name: Clone Telegram-iOS (history only)
+        run: |
+          set -euo pipefail
+          git clone --filter=blob:none --no-checkout \
+            https://github.com/TelegramMessenger/Telegram-iOS.git telegram-ios
+
+      - name: Find the commit the patch was made for
+        working-directory: telegram-ios
+        run: |
+          set -euo pipefail
+          cat > /tmp/find-base.py <<'PYEOF'
+          import re, subprocess, sys
+          patch, limit = sys.argv[1], sys.argv[2]
+          def git(*a, inp=None):
+              return subprocess.run(["git", *a], input=inp, capture_output=True, text=True).stdout
+          files, cur = {}, None
+          for line in open(patch, encoding="utf-8", errors="replace"):
+              m = re.match(r"diff --git a/(.+?) b/", line)
+              if m:
+                  cur = m.group(1)
+                  continue
+              m = re.match(r"index ([0-9a-f]+)\.\.([0-9a-f]+)", line)
+              if m and cur and set(m.group(1)) != {"0"}:
+                  files[cur] = m.group(1)
+          best = (-1, "", [])
+          for c in git("rev-list", f"--max-count={limit}", "HEAD").split():
+              inp = "".join(f"{c}:{p}\n" for p in files)
+              out = git("cat-file", "--batch-check=%(objectname)", inp=inp).splitlines()
+              miss = [p for (p, h), o in zip(files.items(), out) if not o.startswith(h)]
+              if len(files) - len(miss) > best[0]:
+                  best = (len(files) - len(miss), c, miss)
+              if not miss:
+                  break
+          print(best[1])
+          PYEOF
+          BASE="$(python3 /tmp/find-base.py ../pampgram/mod/telegram-ios.patch 5000)"
+          echo "Chosen Telegram-iOS commit: $BASE"
+          git checkout --quiet "$BASE"
+          echo "$BASE" > ../UPSTREAM-COMMIT.txt
+
+      - name: Apply the PampGram patch and post-patch scripts
+        working-directory: telegram-ios
+        run: |
+          set -euo pipefail
+          git apply --check ../pampgram/mod/telegram-ios.patch
+          git apply ../pampgram/mod/telegram-ios.patch
+          mkdir -p submodules/TelegramUI/Components/PampGram
+          cp -R ../pampgram/mod/components/. submodules/TelegramUI/Components/PampGram/
+          python3 ../pampgram/mod/apply-profile-visuals.py
+          perl -pi -e 's/pgDatacenter = resource\.datacenterId/pgDatacenter = Int32(clamping: resource.datacenterId)/' ../pampgram/mod/apply-profile-info.py
+          python3 ../pampgram/mod/apply-profile-info.py
+
+      - name: Collect files
+        working-directory: telegram-ios
+        run: |
+          set -u
+          OUT="$GITHUB_WORKSPACE/out"
+          mkdir -p "$OUT"
+          cp ../UPSTREAM-COMMIT.txt "$OUT/"
+          : > "$OUT/files-found.txt"
+          for n in TelegramRootController.swift TabBarController.swift ChatListController.swift \
+                   ChatListControllerNode.swift ChatListContainerNode.swift ChatListNode.swift ChatListItem.swift \
+                   PeerInfoScreen.swift PeerInfoSettingsItems.swift PeerInfoScreenSettingsActions.swift \
+                   PeerInfoScreenHeaderNode.swift PeerInfoHeaderNode.swift \
+                   ChatController.swift ChatControllerNode.swift ChatTextInputPanelNode.swift \
+                   ChatInterfaceStateContextMenus.swift ChatMessageBubbleItemNode.swift \
+                   ChatMessageAnimatedStickerItemNode.swift ChatMessageDateAndStatusNode.swift \
+                   ChatTranslation.swift StoryItemSetContainerComponent.swift StoryContainerScreen.swift \
+                   MediaPickerScreen.swift LegacyMediaPickers.swift ManagedAudioSession.swift \
+                   PresentationCallManager.swift PresentationCall.swift ExperimentalUISettings.swift \
+                   AppDelegate.swift ApplicationContext.swift SharedAccountContext.swift \
+                   ChatHistoryListNode.swift ChatMessageItemView.swift; do
+            f="$(find submodules Telegram -name "$n" 2>/dev/null | head -1)"
+            if [ -n "$f" ]; then
+              mkdir -p "$OUT/$(dirname "$f")"
+              cp "$f" "$OUT/$f"
+              echo "$f" >> "$OUT/files-found.txt"
+            else
+              echo "NOT FOUND: $n" >> "$OUT/files-found.txt"
+            fi
+          done
+          # карта: в каких файлах встречаются нужные места кода
+          : > "$OUT/keyword-hits.txt"
+          for k in forceTcp forceTCP useTcp enableTCP "toggleStoriesHidden\|hideStories" \
+                   "ChatListFilter\|chatListFilters" "registrationDate" "transcribeAudio\|speechRecognition" \
+                   "maxDimensions\|2560\|1280" "stickerSize\|StickerSize" "TabBarItem\|tabBarItems" \
+                   "makeCall\|requestCall" "preferredInput\|builtInMic\|AVAudioSessionPortBuiltInMic"; do
+            echo "## $k" >> "$OUT/keyword-hits.txt"
+            grep -rIl --include='*.swift' -e "$k" submodules Telegram 2>/dev/null | head -25 >> "$OUT/keyword-hits.txt" || true
+          done
+          # дерево модулей и размер
+          find submodules -maxdepth 2 -type d | sort > "$OUT/module-tree.txt"
+          cat "$OUT/files-found.txt"
+          du -sh "$OUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nora-ios-all
+          path: out
+          if-no-files-found: error
+          retention-days: 7
