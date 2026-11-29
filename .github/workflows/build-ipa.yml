@@ -151,6 +151,26 @@ jobs:
           python3 ../pampgram/mod/apply-profile-info.py
           ls -1 submodules/TelegramUI/Components/PampGram
 
+      # Face Gram: the patch and the Swift sources still say "Нора" (app name in the generated
+      # Info.plist, the Settings entry, the message long-press menu, mod screen titles). The
+      # patch is 1.3 MB and cannot be edited from a phone, so the name is changed here, after
+      # the patch is applied. Each of the three upstream files must contain the word, otherwise
+      # the step stops, because that would mean the patch changed.
+      - name: Rename the app to Face Gram
+        working-directory: telegram-ios
+        run: |
+          set -euo pipefail
+          for f in Telegram/BUILD \
+                   submodules/TelegramUI/Components/PeerInfo/PeerInfoScreen/Sources/PeerInfoSettingsItems.swift \
+                   submodules/TelegramUI/Sources/ChatInterfaceStateContextMenus.swift; do
+            grep -q 'Нора' "$f" || { echo "FAIL: no 'Нора' in $f"; exit 1; }
+            perl -pi -e 's/Нора/Face Gram/g' "$f"
+          done
+          grep -rl 'Нора' submodules/TelegramUI/Components/PampGram | while read -r f; do
+            perl -pi -e 's/Нора/Face Gram/g' "$f"
+          done
+          grep -rn 'Нора' Telegram/BUILD submodules/TelegramUI/Components/PampGram submodules/TelegramUI/Sources || echo "no 'Нора' left"
+
       # Signing, the whole story in one place.
       #
       # Two separate problems had to be solved here, and the first one masked the second.
