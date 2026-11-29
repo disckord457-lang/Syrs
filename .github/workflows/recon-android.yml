@@ -669,6 +669,14 @@ jobs:
           import android.widget.LinearLayout;
           import android.widget.ScrollView;
           import android.widget.TextView;
+          import android.app.AlertDialog;
+          import android.os.Build;
+          import android.os.CancellationSignal;
+          import android.hardware.biometrics.BiometricPrompt;
+          import android.widget.Switch;
+          import android.widget.ScrollView;
+          import android.widget.Toast;
+          import java.util.concurrent.Executor;
           import org.telegram.messenger.AndroidUtilities;
           import org.telegram.messenger.NoraFeatures;
           import org.telegram.messenger.UserConfig;
@@ -770,28 +778,15 @@ jobs:
               // Screen
               // ------------------------------------------------------------------------------------------
               private void computeColors() {
-                  int w = Theme.getColor(Theme.key_windowBackgroundWhite);
-                  double lum = (0.299 * Color.red(w) + 0.587 * Color.green(w) + 0.114 * Color.blue(w)) / 255.0;
-                  boolean dark = lum < 0.5;
-                  if (dark) {
-                      bg = 0xFF000000;
-                      card = 0xFF1C1C1E;
-                      textPrimary = 0xFFFFFFFF;
-                      textSecondary = 0xFF8E8E93;
-                      divider = 0xFF2E2E30;
-                      switchOff = 0xFF39393D;
-                      pressed = 0x1AFFFFFF;
-                  } else {
-                      bg = 0xFFF2F2F7;
-                      card = 0xFFFFFFFF;
-                      textPrimary = 0xFF000000;
-                      textSecondary = 0xFF6D6D72;
-                      divider = 0xFFE5E5EA;
-                      switchOff = 0xFFE3E3E8;
-                      pressed = 0x14000000;
-                  }
-                  accent = 0xFF3478F6;
-                  switchOn = 0xFF34C759;
+                  bg = 0xFF090A10;
+                  card = 0xFF171A27;
+                  textPrimary = 0xFFF7F7FC;
+                  textSecondary = 0xFF9298AD;
+                  divider = 0xFF292D3C;
+                  switchOff = 0xFF34384A;
+                  pressed = 0x22A78BFA;
+                  accent = 0xFF9B7BFF;
+                  switchOn = 0xFF8B6CFF;
               }
               @Override
               public View createView(Context context) {
@@ -826,6 +821,123 @@ jobs:
                   rebuild(context, "");
                   return fragmentView;
               }
+              private void authenticateOwner(final Context context) {
+                  if (Build.VERSION.SDK_INT < 28) {
+                      new AlertDialog.Builder(context)
+                          .setTitle("Face Gram • Владелец")
+                          .setMessage("Для защищённого входа требуется Android 9 или новее с системной биометрией.")
+                          .setPositiveButton("Понятно", null).show();
+                      return;
+                  }
+                  try {
+                      Executor executor = context.getMainExecutor();
+                      BiometricPrompt prompt = new BiometricPrompt.Builder(context)
+                          .setTitle("Face Gram • Владелец")
+                          .setSubtitle("Подтвердите личность системной биометрией")
+                          .setDescription("Доступ только после проверки устройства")
+                          .setNegativeButton("Отмена", executor, (dialog, which) -> {})
+                          .build();
+                      prompt.authenticate(new CancellationSignal(), executor, new BiometricPrompt.AuthenticationCallback() {
+                          @Override
+                          public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
+                              super.onAuthenticationSucceeded(result);
+                              showOwnerPanel(context);
+                          }
+                          @Override
+                          public void onAuthenticationError(int errorCode, CharSequence errString) {
+                              super.onAuthenticationError(errorCode, errString);
+                              Toast.makeText(context, "Доступ не предоставлен", Toast.LENGTH_SHORT).show();
+                          }
+                      });
+                  } catch (Throwable error) {
+                      new AlertDialog.Builder(context).setTitle("Проверка владельца")
+                          .setMessage("Системная биометрия недоступна на этом устройстве. Панель не открыта.")
+                          .setPositiveButton("ОК", null).show();
+                  }
+              }
+              private void showOwnerPanel(final Context context) {
+                  logAdmin(context, "Открыта панель владельца");
+                  final int darkBg = 0xFF0A0B12;
+                  final int panel = 0xFF171A27;
+                  final int violet = 0xFF9B7BFF;
+                  final LinearLayout root = new LinearLayout(context);
+                  root.setOrientation(LinearLayout.VERTICAL);
+                  root.setPadding(AndroidUtilities.dp(18), AndroidUtilities.dp(12), AndroidUtilities.dp(18), AndroidUtilities.dp(16));
+                  root.setBackground(round(darkBg, 24));
+                  TextView heading = text(context, "FACE GRAM  /  OWNER", 12, violet, 8, 8, 8, 4, false);
+                  heading.setTypeface(Typeface.DEFAULT_BOLD);
+                  root.addView(heading);
+                  TextView subtitle = text(context, "Центр управления", 23, 0xFFFFFFFF, 8, 2, 8, 14, false);
+                  subtitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
+                  root.addView(subtitle);
+                  addAdminSection(context, root, "МОДУЛИ", panel);
+                  addAdminToggle(context, root, "Ghost · скрыть прочтение", NoraFeatures.KEY_GHOST_READ, false);
+                  addAdminToggle(context, root, "Ghost · скрыть набор текста", NoraFeatures.KEY_GHOST_TYPING, false);
+                  addAdminToggle(context, root, "Ghost · статус офлайн", NoraFeatures.KEY_GHOST_ONLINE, false);
+                  addAdminToggle(context, root, "Информация профиля", NoraFeatures.KEY_PROFILE_INFO, true);
+                  addAdminToggle(context, root, "Снежные эффекты", NoraFeatures.KEY_SNOW, true);
+                  addAdminToggle(context, root, "Большие фотографии", NoraFeatures.KEY_BIG_PHOTOS, false);
+                  addAdminToggle(context, root, "Подтверждение вызова", NoraFeatures.KEY_CALL_CONFIRM, true);
+                  addAdminSection(context, root, "ДИАГНОСТИКА", panel);
+                  String diagnostics = "Версия Android: " + Build.VERSION.RELEASE + " (API " + Build.VERSION.SDK_INT + ")"
+                      + "\nУстройство: " + Build.MANUFACTURER + " " + Build.MODEL
+                      + "\nПакет: " + context.getPackageName()
+                      + "\nПамять приложения: " + (Runtime.getRuntime().totalMemory() / 1048576L) + " МБ";
+                  TextView diag = text(context, diagnostics, 13, 0xFFB9BED0, 14, 12, 14, 12, false);
+                  diag.setBackground(round(panel, 18));
+                  root.addView(diag, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  addAdminSection(context, root, "ЖУРНАЛ ДЕЙСТВИЙ", panel);
+                  TextView log = text(context, getAdminLog(context), 12, 0xFF9EA4B8, 14, 12, 14, 12, false);
+                  log.setBackground(round(panel, 18));
+                  root.addView(log, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+                  ScrollView scroll = new ScrollView(context);
+                  scroll.setFillViewport(false);
+                  scroll.addView(root);
+                  new AlertDialog.Builder(context).setView(scroll)
+                      .setPositiveButton("Закрыть", null)
+                      .setNeutralButton("Очистить журнал", (d, w) -> {
+                          context.getSharedPreferences("facegram_owner", Context.MODE_PRIVATE).edit().remove("log").apply();
+                          logAdmin(context, "Журнал очищен");
+                          Toast.makeText(context, "Журнал очищен", Toast.LENGTH_SHORT).show();
+                      }).show();
+              }
+              private void addAdminSection(Context context, LinearLayout root, String title, int panel) {
+                  TextView label = text(context, title, 11, 0xFF8E91A8, 8, 18, 8, 8, false);
+                  label.setTypeface(Typeface.DEFAULT_BOLD);
+                  root.addView(label);
+              }
+              private void addAdminToggle(Context context, LinearLayout root, String title, String key, boolean def) {
+                  LinearLayout row = new LinearLayout(context);
+                  row.setGravity(Gravity.CENTER_VERTICAL);
+                  row.setPadding(AndroidUtilities.dp(14), AndroidUtilities.dp(8), AndroidUtilities.dp(12), AndroidUtilities.dp(8));
+                  row.setBackground(round(0xFF171A27, 16));
+                  TextView name = text(context, title, 14, 0xFFE9EAF2, 0, 0, 8, 0, false);
+                  row.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                  Switch toggle = new Switch(context);
+                  toggle.setButtonTintList(android.content.res.ColorStateList.valueOf(0xFF9B7BFF));
+                  toggle.setChecked(NoraFeatures.get(key, def));
+                  toggle.setOnCheckedChangeListener((button, checked) -> {
+                      NoraFeatures.set(key, checked);
+                      if (NoraFeatures.KEY_SNOW.equals(key) && getParentActivity() != null) NoraFeatures.refreshSnow(getParentActivity());
+                      logAdmin(context, title + (checked ? " · включено" : " · выключено"));
+                  });
+                  row.addView(toggle);
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.bottomMargin = AndroidUtilities.dp(5);
+                  root.addView(row, lp);
+              }
+              private String getAdminLog(Context context) {
+                  String value = context.getSharedPreferences("facegram_owner", Context.MODE_PRIVATE).getString("log", "Пока нет действий");
+                  return value == null || value.length() == 0 ? "Пока нет действий" : value;
+              }
+              private void logAdmin(Context context, String action) {
+                  android.content.SharedPreferences prefs = context.getSharedPreferences("facegram_owner", Context.MODE_PRIVATE);
+                  String old = prefs.getString("log", "");
+                  String line = new java.text.SimpleDateFormat("dd.MM HH:mm:ss", Locale.getDefault()).format(new java.util.Date()) + "  ·  " + action;
+                  String next = line + (old == null || old.length() == 0 ? "" : "\n" + old);
+                  if (next.length() > 1800) next = next.substring(0, 1800);
+                  prefs.edit().putString("log", next).apply();
+              }
               private View buildSearch(final Context context) {
                   LinearLayout box = new LinearLayout(context);
                   box.setOrientation(LinearLayout.HORIZONTAL);
@@ -842,6 +954,11 @@ jobs:
                   searchField.setSingleLine(true);
                   searchField.setBackground(null);
                   searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+                  // Owner-only entry: long-press the settings search field, then confirm with system biometrics.
+                  searchField.setOnLongClickListener(v -> {
+                      authenticateOwner(context);
+                      return true;
+                  });
                   searchField.setPadding(AndroidUtilities.dp(10), 0, 0, 0);
                   searchField.addTextChangedListener(new TextWatcher() {
                       @Override
