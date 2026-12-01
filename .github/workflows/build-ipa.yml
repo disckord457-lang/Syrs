@@ -52,11 +52,12 @@ jobs:
           echo "OK: all required files are present."
 
       # Face Gram on iOS: the product name (home-screen name, settings titles) and falling
-      # snowflakes with a switch in Settings -> Face Gram -> Appearance. Applied to the unpacked
+      # snowflakes with a switch in Settings -> Face Gram -> Appearance, and separate switches for the
+      # profile rows (ID / data centre / registration date) in the same screen. Applied to the unpacked
       # mod/ folder BEFORE the patch is applied. The snow is plain UIKit inside the existing
       # PampGramCore module (no change to Telegram's own files). Every edit must match exactly
       # once; the build stops naming the file otherwise.
-      - name: Face Gram - product name and snowflakes
+      - name: Face Gram - name, snowflakes and profile switches
         working-directory: pampgram
         run: |
           cat > /tmp/FaceGramSnow.swift <<'FACEGRAM_SWIFT_EOF'
@@ -249,21 +250,28 @@ jobs:
           ap = f"{COMP}/PampGramSettingsUI/Sources/PampGramAppearanceScreen.swift"
           patch(ap,
                 "    case appHeader(String), icon(PresentationAppIcon)\n",
-                "    case appHeader(String), icon(PresentationAppIcon), snow(String, Bool)\n",
-                "snow: entry case")
+                "    case appHeader(String), icon(PresentationAppIcon), snow(String, Bool), profileId(String, Bool), profileDC(String, Bool), profileReg(String, Bool)\n",
+                "snow + profile toggles: entry cases")
           patch(ap,
                 "        case .appHeader, .icon: return 5\n",
                 "        case .appHeader, .icon, .snow: return 5\n",
                 "snow: section")
           patch(ap,
-                "case .icon: return 31;",
-                "case .icon: return 31; case .snow: return 32;",
-                "snow: order")
+                "        case .profileHeader, .profileInfo: return 4\n",
+                "        case .profileHeader, .profileInfo, .profileId, .profileDC, .profileReg: return 4\n",
+                "profile toggles: section")
+          patch(ap,
+                "case .appHeader: return 30; case .icon: return 31;",
+                "case .appHeader: return 35; case .icon: return 36; case .snow: return 37; case .profileId: return 30; case .profileDC: return 31; case .profileReg: return 32;",
+                "snow + profile toggles: order")
           patch(ap,
                 "        case let .reset(title): return ItemListActionItem(",
                 "        case let .snow(title, value): return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, sectionId: self.section, style: .blocks, updated: { newValue in FaceGramSnow.shared.isEnabled = newValue })\n"
+                "        case let .profileId(title, value): return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, sectionId: self.section, style: .blocks, updated: { newValue in a.toggleProfileRow?(0, newValue) })\n"
+                "        case let .profileDC(title, value): return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, sectionId: self.section, style: .blocks, updated: { newValue in a.toggleProfileRow?(1, newValue) })\n"
+                "        case let .profileReg(title, value): return ItemListSwitchItem(presentationData: presentationData, systemStyle: .glass, title: title, value: value, sectionId: self.section, style: .blocks, updated: { newValue in a.toggleProfileRow?(2, newValue) })\n"
                 "        case let .reset(title): return ItemListActionItem(",
-                "snow: row")
+                "snow + profile toggles: rows")
           patch(ap,
                 "currentIconName.get(), PampGramProfileInfoStore.signal(postbox: context.account.postbox))",
                 "currentIconName.get(), PampGramProfileInfoStore.signal(postbox: context.account.postbox), FaceGramSnow.shared.enabledSignal)",
@@ -276,6 +284,58 @@ jobs:
                 "        entries.append(.reset(",
                 "        entries.append(.snow(\"❄ Снежинки\", snowOn))\n        entries.append(.reset(",
                 "snow: list entry")
+
+          # 3. Separate switches for the profile rows: Telegram ID / data centre / registration date ----------
+          patch(ap,
+                "    let toggleProfileInfo: (Bool) -> Void\n",
+                "    let toggleProfileInfo: (Bool) -> Void\n"
+                "    var toggleProfileRow: ((Int, Bool) -> Void)? = nil\n",
+                "profile toggles: argument")
+          patch(ap,
+                "        reset: { update { _ in .default } }\n    )\n",
+                "        reset: { update { _ in .default } }\n    )\n"
+                "    arguments.toggleProfileRow = { kind, value in let _ = context.account.postbox.transaction { transaction in PampGramProfileInfoStore.update(transaction: transaction) { var s = $0; switch kind { case 0: s.showId = value; case 1: s.showDatacenter = value; default: s.showRegistration = value }; return s } }.start() }\n",
+                "profile toggles: handler")
+          patch(ap,
+                ".profileInfo(\"Информация о профиле\", profileInfo.enabled)",
+                ".profileInfo(\"Информация о профиле\", profileInfo.enabled), .profileId(\"ID профилей\", profileInfo.showId), .profileDC(\"Показать дата-центр (DC)\", profileInfo.showDatacenter), .profileReg(\"Показать дату регистрации\", profileInfo.showRegistration)",
+                "profile toggles: list entries")
+
+          pi = f"{COMP}/PampGramCore/Sources/PampGramProfileInfo.swift"
+          patch(pi,
+                "    public var enabled: Bool\n",
+                "    public var enabled: Bool\n    public var showId: Bool\n    public var showDatacenter: Bool\n    public var showRegistration: Bool\n",
+                "profile toggles: state fields")
+          patch(pi,
+                "        self.enabled = enabled\n",
+                "        self.enabled = enabled\n        self.showId = true\n        self.showDatacenter = true\n        self.showRegistration = true\n",
+                "profile toggles: init")
+          patch(pi,
+                "        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false\n",
+                "        self.enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? false\n"
+                "        self.showId = try container.decodeIfPresent(Bool.self, forKey: .showId) ?? true\n"
+                "        self.showDatacenter = try container.decodeIfPresent(Bool.self, forKey: .showDatacenter) ?? true\n"
+                "        self.showRegistration = try container.decodeIfPresent(Bool.self, forKey: .showRegistration) ?? true\n",
+                "profile toggles: decode")
+          patch(pi,
+                "extension PampGramPreferencesKeys {\n    public static let profileInfo",
+                "extension PampGramProfileInfoState {\n"
+                "    /// Which of the profile rows (ids 9100..9102) the user switched on; other rows are always shown.\n"
+                "    public func shows(rowId: Int) -> Bool {\n"
+                "        switch rowId {\n"
+                "        case 9_100: return self.showId\n"
+                "        case 9_101: return self.showDatacenter\n"
+                "        case 9_102: return self.showRegistration\n"
+                "        default: return true\n"
+                "        }\n"
+                "    }\n"
+                "}\n\n"
+                "extension PampGramPreferencesKeys {\n    public static let profileInfo",
+                "profile toggles: filter")
+          patch(f"{MOD}/apply-profile-info.py",
+                "for pgRow in pgRows {",
+                "for pgRow in pgRows where pampGramProfileInfo.shows(rowId: pgRow.0) {",
+                "profile toggles: use them in the profile rows")
           print("FACE GRAM IOS OVERLAY APPLIED")
           FACEGRAM_PY_EOF
           python3 /tmp/facegram-ios-overlay.py /tmp/FaceGramSnow.swift
